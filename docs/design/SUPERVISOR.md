@@ -1,6 +1,8 @@
 # go-supervise/supervisor — a cross-platform service supervisor with stated semantics
 
-Status: **DRAFT 17, 2026-11-24. `Compile` of draft 8 is implemented in go-supervise/supervisor; the pure FSM (PR #5, `fsm/`) is under review. Draft 17 changes only §3.8 Gate 1 (below). Draft 16 changes no cell of the event table, the guard grid or settle; it fixes the evaluation order of propagation and the readings of §2.3, §2.4 and §3.8 that PR #5 found ambiguous. §7 is unchanged.**
+Status: **DRAFT 18, 2026-12-04 (draft 18 adds §14, requirements only; the rest is draft 17 of 2026-11-24). `Compile` of draft 8 is implemented in go-supervise/supervisor; the pure FSM (PR #5, `fsm/`) is under review. Draft 17 changes only §3.8 Gate 1 (below). Draft 16 changes no cell of the event table, the guard grid or settle; it fixes the evaluation order of propagation and the readings of §2.3, §2.4 and §3.8 that PR #5 found ambiguous. §7 is unchanged.**
+
+**Changelog, draft 18** (requirements from go-authn/bridge `docs/design/ha.md` §5.6; edit confined to the new §14, this line and a pointer in §12): eight requirements of a PostgreSQL + consensus-operator deployment (H1–H8): handover of the core by re-exec, a persistent fence holder, lifecycle control by another service, oneshots that must not be re-run, probes that report without restarting, staged stop signals to the main process, isolation from instance escalation, and packaging. No cell, guard or settle rule changes in this draft; §14.9 lists, per requirement, the existing decision it conflicts with.
 
 **Changelog, draft 17** (review of PR #5 at bc1e16a; edit confined to §3.8 Gate 1): the product search of pairs does not close on any plan with N ≥ 2 (measured: 60 321 to 92 243 one-copy states and the pair cap of 300 000 reached, `exhaustive=false` on every plan), so it is a smoke test by draft 16's own rule. Gate 1 becomes **Theorem U**, an unwinding check (the unwinding theorem of Goguen–Meseguer and Rushby's 1992 formulation; neither text was reopened for this draft, and the proof below stands on its own) that costs one pass over the **one-copy** graph instead of its square, implies Theorem G item 1, and closes per service (N = 1: 25 932 states × 30 inputs = 777 960 cases, 0.26 s, measured); N ≥ 2 is covered by **Theorem C**, frame lemmas checked exhaustively on bounded neighbourhoods, which compose under `Compile`'s structure. The three red witnesses stay red under U on a partial graph (a red of U is local and needs no closure); the abstraction must add the stale-generation inputs it currently drops.
 
@@ -1766,6 +1768,8 @@ Nothing. The three items left open in draft 6 were decided on 2026-11-23:
 2. **The binary name:** `svd`.
 3. **D2:** option A (§13).
 
+**Draft 18 (§14), open, for the user:** handover by re-exec (H1, option a) and the rewording of « children never outlive svd »; a persistent fence holder that Quiescing does not clear (H2); how a non-owner service gets lifecycle control of a service that runs as another account (H3, against E1); `rerun = forbidden` or not (H4); liveness `action = report` or not (H5); `stop.stages` and `stop.target` (H6); and the pending `instance.charge = false` below, for which H7 is a concrete case.
+
 **Open technical items, all marked *(unverified)* above:**
 
 - Windows AF_UNIX peer identity, and the named-pipe rules;
@@ -2078,3 +2082,107 @@ Nothing. The three items left open in draft 6 were decided on 2026-11-23:
 **Option A.** It keeps one instance and one configuration, it restores the full statement of Theorem G under an explicit OS hypothesis, and its only cost, no require edge from an outsider into a grant, is the condition that makes the proof work. Option B is the stronger boundary and the right choice if delegation to untrusted principals becomes common; it can be added later without changing the FSM. Option C is not recommended: it names the hole instead of closing it.
 
 The two REVIEW-3 counter-examples are named regression tests (§10), with option A's outcomes: R_inst untouched, and `ErrGrantNotClosed` at Compile.
+
+---
+
+## 14. Requirements from stateful HA services (PostgreSQL + consensus operator) — DRAFT 18, OPEN
+
+**Status.** This section states requirements; it changes **no** cell of §3.4, §3.5 or settle, and no rule of §1–§13. Each requirement says what it would change and which existing decision it conflicts with. Nothing here is decided; §12 lists the decisions it asks for.
+
+**Source.** go-authn/bridge `docs/design/ha.md` at `8255d9837cfde4385c837dc38e0b211959491e68`, §5.3–§5.6 (`:275-562`), which evaluates svd as the supervisor of a three-site PostgreSQL cluster whose failover is decided by a Raft voter embedded in an **operator** process beside PostgreSQL (§5.4 `:353-385`). Its verdict is « open »: production Debian uses two systemd units until the items below exist (§5.6 `:549-562`). PostgreSQL behaviour is cited from the PostgreSQL documentation pages opened on 2026-12-04: *Shutting Down the Server* (« server-shutdown »), *pg_rewind*, and *Log-Shipping Standby Servers* (« warm-standby »). Patroni's replication-modes page was opened; it does not say whether Patroni is PostgreSQL's parent, so nothing below rests on Patroni. **Not opened:** go-proc/supervisor, go-proc/respawn, go-zpkg/zpkx; a comparison with them is left to the review of this draft.
+
+**The shape of the plan.** Two services on each node: `operator` (the voter, and the only writer of PostgreSQL's role) and `postgresql`, with `postgresql want operator` and never `operator require postgresql` (bridge `:506`), so the voter outlives every PostgreSQL stop, which is why bridge §5.5 (`:387-487`) rejected an in-postmaster voter.
+
+### 14.1 H1 — Children that survive a planned restart or upgrade of svd
+
+**Need.** Upgrading svd, or restarting it to load a new binary, must not stop PostgreSQL or the voter (bridge `:511`, missing item 2 at `:549-562`). Today it does: §7 (`:1447`) says an upgrade « takes effect at the next start of the core », and §5.1 (`:1287-1291`) names Leaked trees and the macOS double-fork as the **only** exceptions to « children never outlive svd ».
+
+**Why the rule exists.** REVIEW-1 M10 (`REVIEW-1.md:306-315`) states the rule as a premise and does not argue it. The design depends on it in these places, which is what any exception must preserve:
+
+1. **Model state lives in the core's memory:** epoch, generation, tree bit, `exit`, `cause`, holders (§2.3), R_A and R_inst (§3.3), open transactions (§2.4).
+2. **Identity and reaping need parenthood.** An epoch, not a pid, names a tree (`:570`); O1 observes with `waitid WNOWAIT` or a pidfd, drains, then reaps (`:574-575`, §5.1 `:1268-1269`). Only the parent can `waitid` a child and read its status.
+3. **svd holds the pipes.** Logs are a pipe per service read by svd (§9 `:1580-1585`); readiness and status pipes are svd's. When the reader dies, the service gets EPIPE or SIGPIPE on its next log write.
+4. **Delegation.** M_p is parent and subreaper of grant(p)'s trees; at a monitor's death svd freezes, then kills (`:797-799`). The orphan bound `budget.pids` + `reap.batch` and row H12 (pid reuse) assume this.
+5. **Platform kill-on-death.** Windows `KILL_ON_JOB_CLOSE` (`:1278`) and Linux `Pdeathsig` (`:1282-1285`) kill the tree when svd dies, by design.
+
+**Options.**
+
+- **(a) Handover by re-exec (recommended for planned restarts).** The running core stops taking events at a step boundary, writes its whole model state into a sealed memfd (the plan already travels that way, [Host+15] T18), clears `FD_CLOEXEC` on every pidfd, cgroup directory fd, pipe end and listener it holds, and `execve`s the new binary **in the same pid**. The new core reads the state, checks its version and digest, and resumes. Parenthood never changes, so items 2–5 hold as they are: same parent, same pidfds, same pipe readers (the kernel buffers writes during the exec; a service blocks at worst for the length of the exec, it never sees EPIPE), and `Pdeathsig` does not fire, since it fires on the death of the parent **thread**, and must be re-checked because `execve` ends every thread but one (*unverified, test `TestHandoverPdeathsig`, P1*). M_p and L_p are separate processes; they survive the core's exec only if the core's death protocol (`:797-799`) is told the core did not die. Simplest v1: handover is refused (`ErrHandoverDelegated`) while any monitor exists, i.e. owner-only plans.
+- **(b) Re-adoption after a crash.** A new core finds orphaned trees through their cgroups and `pidfd_open`s their members. It is **not** their parent: it cannot `waitid` them, cannot read an exit status (the reaper above it reaps them), and the pipes died with the old core. O1's drain and E8 (status pipe) cannot be stated; the FSM would need a state « Adopted » with no `exit` and its own invariants, and logs need an outside fd store (systemd's `FDSTORE=1`, mode B only). This is a second execution model, not an extension of the first.
+- **(c) A per-service « survives the supervisor » flag** (bridge's alternative). Rejected: it is a flag bolted on the FSM, and a flagged tree after an svd crash is exactly (b) with the model state lost.
+
+**Proposed model change (for (a)).** Add a value to the instance `mode` beside Running and Quiescing: **Handover**. Entered by an owner-only API call `svd upgrade` (it reads the new executable by the path pinned under §7.2, opened at the call, not at the core's start). In Handover: no event is dequeued; timers keep their absolute deadlines, so a deadline that passes during the exec fires on resume (Theorem B's bounds count wall time, unchanged). Stated invariants: **HV1** the serialised state is exactly the state of §3.2 plus holders, R sets and transactions, versioned, and the new core refuses a state whose version it does not know (it then exits with the old binary still installed, and the trees go down as today); **HV2** every populated tree before is populated after, in the same state (I2, I6); **HV3** no event is lost: sources are level-triggered (O1 peeks with WNOWAIT), so an exit during the exec is observed by the new core. A crash of svd stays fatal to its trees.
+
+**Conflict.** With §5.1 `:1287-1291` and REVIEW-1 M10, but only in wording: under (a) no child outlives svd's **pid**; it outlives one image of it. The rule would read « children never outlive the svd process ». (b) and (c) conflict with the rule itself.
+
+### 14.2 H2 — A stop that survives a restart of svd (fencing)
+
+**Need.** When the voter fences a node, it stops PostgreSQL; that stop must still hold if svd restarts (bridge missing item 3, `:549-562`), otherwise `boot` brings back a fenced primary.
+
+**Today.** Goal is a least fixpoint over **positive** holders (§2.3 `:477-509`): `boot` holds X iff `enabled`, a request holder h(q, X) holds it up. `stop X` removes q's holder and returns `ErrStillWanted` (`:503-507`) while another holder remains, here `boot`. Holders are in memory; their persistence across a restart is not stated.
+
+**Proposed change.** A **fence holder** f(q, X): a negative holder that forces goal(X) = down whatever the positive holders, persisted in a file svd owns (not in the plan, which is configuration). The goal becomes `up iff (positive holders ∪ propagation) ≠ ∅ ∧ fences(X) = ∅`, and a fence propagates downward along `require` only (a fenced X takes its require-dependents with it, through G_lost, uncharged). Under handover (14.1 a) fences travel in the state; across a cold start they are read before the first round. A fence is cleared only by the principal that set it or the owner.
+
+**Conflict.** With §2.3: goal is no longer monotone in holders, so the fixpoint argument needs restating (a negative holder is stratified: fences are applied after the positive fixpoint, so it remains a fixpoint over a fixed set). Also with Quiescing, which « clears all holders » (`:697`): a fence must **not** be cleared by Quiescing, or an escalation unfences a node.
+
+### 14.3 H3 — Lifecycle owned by another service: order, demote, grant
+
+**Order.** Covered by `postgresql want operator` (§2.1): the operator starts first and its failure never stops PostgreSQL. No change.
+
+**Demote.** PostgreSQL promotes without a restart (`pg_ctl promote`, `pg_promote()`), but becomes a standby only at a start that finds `standby.signal` in the data directory (warm-standby page). The operator writes the file, then requests Rs (`svd restart postgresql`, bridge `:509`); Ready × Rs = stopwait(restart) exists. No per-start argument is needed (§8.3 `:1549-1574` has none) **provided** the file is written before the request and the restart is ordered after it, which the API's synchronous reply gives.
+
+**Authority.** The operator needs `restart` and `stop` on `postgresql`. §8.2: `runs_as(X, p) ⟺ X ∈ grant(p)` (`:277-286`), and grants are closed under reverse edges (`:1538`, `ErrGrantNotClosed`). Granting the operator's principal p `postgresql` therefore forces PostgreSQL to **run as p**, and `postgresql want operator` puts the operator in the grant too.
+
+**Conflict.** With E1 (`runs_as ⟺ grant`): PostgreSQL runs as `postgres`, the operator as its own account, and neither should own the other's files. Options: (i) both run as one principal (weakens isolation between the voter and the database); (ii) the operator is owner-class (`api.admin`), which gives it every service; (iii) a new grant kind « control without run_as » (lifecycle verbs only, no exec, env or credential authority), which reopens E1's proof that delegation cannot escalate. This is a user decision.
+
+### 14.4 H4 — Oneshots gated on a condition (pg_rewind, re-clone)
+
+**Need.** After a demote of a former primary, `pg_rewind` (or, if that fails, a re-clone) must run with PostgreSQL **stopped** and before PostgreSQL starts (bridge `:510`).
+
+**PostgreSQL facts (pg_rewind page).** The target must have been shut down cleanly, or pg_rewind first runs single-user crash recovery (unless `--no-ensure-shutdown`); it needs `wal_log_hints` or data checksums; `-R` writes `standby.signal` and needs `--source-server`; and « if pg_rewind fails while processing, then the data folder of the target is likely not in a state that can be recovered … taking a new fresh backup is recommended ».
+
+**Shape.** Two oneshots, `pg-rewind` and `pg-reclone`, with `restart.on = never`, and `postgresql order` after both; the operator starts the one it chose by API, then restarts PostgreSQL. A gate on a file (« run only if `rewind.needed` exists ») is **not** proposed: the operator already decides, and a file condition is a second, unsynchronised decider.
+
+**Conflict.** With the oneshot obligation (`:656`, E7): a oneshot must tolerate being re-run (it is re-run once when its exit is dequeued after `term`, settle rule 3 at `:674`). pg_rewind interrupted mid-way is **not** re-runnable; its failure routes to a re-clone, not a retry. Options: (i) the oneshot's `stop.timeout` is long enough that a dependency loss never interrupts it, and `pg-rewind`'s Failed is read by the operator, which then starts `pg-reclone` (no FSM change; the obligation is met by making the second run a no-op that exits `fail`, which pg_rewind's own checks give on a damaged target *(unverified, test against PostgreSQL 17 in P1)*); (ii) a `rerun = forbidden` kind attribute that makes settle rule 3's E7 branch go to Failed(interrupted) instead of re-running. (ii) changes settle; (i) does not. The re-clone must remove the old data directory first (bridge `:510`), so it too is idempotent by construction.
+
+### 14.5 H5 — Probes that report without restarting
+
+**Need.** A standby replaying WAL is legitimately not serving; catch-up « may be long immediately after the standby has been created » (warm-standby page). A probe sees liveness only, never role (bridge `:508`); role is the operator's.
+
+**Today.** §4.3 `:1253`: « Every Fall is charged »; Ready × Fa = stopwait(fail), i.e. a restart, and a slow standby that fails a probe is restarted, which restarts its catch-up. Readiness is latched per epoch (§4.1), and Starting is bounded by `start.timeout`, so a recovery that replays for longer than StartTO is killed.
+
+**Proposed change.** Two readings of one need, both avoiding a flag on the FSM: (i) readiness by `fd` or `sd_notify` from PostgreSQL's own start path (it reports ready only when it accepts connections), with `start.timeout` sized to the worst replay, and liveness by a probe that tests **process** liveness only (the postmaster answers, `pg_isready` exit 0 or 1, not 2); (ii) a liveness `action ∈ {restart, report}` (K1, definition authority), where `report` turns Fall into a status change visible in `/v1/health` and `STATUS=` with no cell of §3.4 taken: Ready × Fa becomes ⊘ for `report` services. (ii) changes one cell's reading and the meaning of « Every Fall is charged ».
+
+**Conflict.** (ii) with §4.3 item 3 and with `/v1/health` (`:1255-1258`), which would need a third answer (« up, degraded »). (i) conflicts with nothing but puts the whole recovery bound in `start.timeout`, which Theorem P2b's V(A) (`:1108`) then multiplies into the intensity window.
+
+### 14.6 H6 — Stop escalation by stages, signalled to the main process
+
+**PostgreSQL facts (server-shutdown page).** SIGTERM is **smart** shutdown: it waits for every session to end, so it is unbounded. SIGINT is **fast**: it aborts transactions and shuts down cleanly. SIGQUIT is **immediate**: the postmaster SIGKILLs its children after 5 s, and the next start runs WAL recovery; « recommended only in emergencies ». SIGKILL to the postmaster is discouraged: it does not relay to children and leaks shared memory and semaphores.
+
+**Today.** `term` sends `stop.signal` to the **whole tree** and arms `stop.timeout`; Stopping × StopTO = kill, which SIGKILLs the tree; Killing × KTO = →Leaked (`:647-655`, §3.4). One signal, then SIGKILL.
+
+**Proposed change.** `stop.stages`, a K1 list of (signal, timeout) pairs replacing the pair (`stop.signal`, `stop.timeout`) (the current form is the one-element list), and a `stop.target ∈ {tree, main}`. Stopping becomes **Stopping[k]**, k < |stages|; Stopping[k] × StopTO → Stopping[k+1] (send stage k+1's signal), and Stopping[last] × StopTO = kill as today. The state count stays 11 if k is a variable of Stopping, as `gen` is of an epoch; Theorem B's bound for Stopping becomes Σ timeouts. For PostgreSQL: `[(SIGINT, 60s), (SIGQUIT, 15s)]`, target `main`; smart shutdown is never the first stage of a supervised stop because it is unbounded. The kill stage stays the tree's (cgroup.kill), which reclaims what SIGKILL to the postmaster would leak only after the backends are gone; the shared-memory leak itself is PostgreSQL's to clear on its next start.
+
+**Conflict.** With `term`'s « to the whole tree » (`:651`): SIGTERM to backends acts as a fast shutdown of each, so a tree signal is wrong for PostgreSQL. The record kind `SIGNAL_MAIN` already exists in M_p's record format (`:750-753`), so the monitor side has the verb; the core path and the FSM do not. Theorem B and Gate 1's abstraction (§3.8) must cover k.
+
+### 14.7 H7 — A flapping database must not take the voter down
+
+**Need.** PostgreSQL must not be `terminal` (bridge `:507`), and its crashes must not overflow R_inst, since Quiescing stops the operator too and the cluster loses a voter exactly when it needs one.
+
+**Today.** Every charge also charges R_inst (§3.3 `:691-700`); a per-service `instance.charge = false` is a user decision not taken (`:872`, `:1801`). This use case is a concrete argument for it, with PostgreSQL's own intensity still bounding its loop (Failed(intensity), which the operator observes and reports). No new mechanism is asked beyond that decision.
+
+### 14.8 H8 — Runtime, packaging, release
+
+Bridge missing items 1, 4, 5 (`:549-562`): a P1 runtime, a Debian package with its mode-B unit (§5.3), and a tagged release. These are phasing, not design: §11's P1 row would list « handover (14.1 a) and stop stages (14.6) » if adopted, and packaging is a P1 deliverable outside this document.
+
+### 14.9 Summary of conflicts
+
+| requirement | conflicts with | nature |
+|---|---|---|
+| H1 handover | §5.1 `:1287-1291`, REVIEW-1 M10 | wording only under (a); the rule itself under (b), (c) |
+| H2 fence | §2.3 (positive holders only), §3.3 `:697` (Quiescing clears holders) | goal loses monotonicity; stratified |
+| H3 control | §8.2 E1 `runs_as ⟺ grant` (`:277-286`), grant closure (`:1538`) | user decision |
+| H4 oneshots | oneshot obligation (`:656`), settle rule 3 (`:674`) | none under (i); settle under (ii) |
+| H5 probes | §4.3 « Every Fall is charged » (`:1253`), `/v1/health` | none under (i); one cell under (ii) |
+| H6 stop stages | `term` to the whole tree (`:651`), Stopping × StopTO | event-table rows of Stopping |
+| H7 isolation | R_inst (§3.3) | pending user decision `:1801` |
