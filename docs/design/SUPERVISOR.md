@@ -11,7 +11,7 @@ Status: **DRAFT 18, 2026-12-04 (draft 18 adds §14, requirements only; the rest 
 - **Lease chain:** one checked inequality with recipe defaults (`voter.lease = 45s`).
 
 Round 5 (reviews of 8a39a71):
-- **RPO 0:** the limit is now stated. RPO 0 covers commits made at `on` or `remote_apply`, and a client that lowers `synchronous_commit` falls outside the contract (assumption A7, open item H9). SR is aligned with weft-ha-postgresql: `ANY 1` over a list pinned to the sync key, and promotion of the highest flush LSN after every member answers.
+- **RPO 0:** the limit is now stated. RPO 0 covers commits made at `on` or `remote_apply`, and a client that lowers `synchronous_commit` falls outside the contract (assumption A7, open item H9). SR is aligned with weft-ha-postgresql: `ANY 1` over a list pinned to the sync key, and promotion of the highest flush LSN after every member answers. New SO1b 4 sets the order: fence the old primary alone, then take a fresh LSN from every member, then choose. This closes the stale-LSN hole that openweft found in weft-ha-postgresql main.
 - **T_fail:** now includes `handover.max`.
 - **Caller-loss fence:** becomes `alive{until}`, so svd fences when the caller's lease ends (assumption A8). `fence.heartbeat` is removed.
 - **Watchdog:** spawned without Pdeathsig; its pid is in HV1.
@@ -2416,7 +2416,7 @@ Theorem G (§3.3 `:844-889`) is about delegated principals. The first text of th
 | svd crashes or is upgraded mid-rewind | — | upgrade refused while act = maint; after a crash, fence and dirty reloaded, outcome `unknown{svd restarted}` |
 | planned switchover, healthy standby | **first** `demote{conninfo}` (or `fence`) on the old primary A; **then**, once SO1 holds, `promote` on the new primary B | `demote` = `pre` writes `standby.signal`, then Rs; its outcome comes after A's stop, with the stop stage. Only a `done{stage}` with a clean stage confirms A has stopped accepting writes; then `promote` on B: outcome `done`, or `unknown` (read B's role before any further step) |
 | crash of an unfenced standby | — | `standby.signal` stays in the data directory until promotion (warm-standby page), so `boot` restarts it as a standby |
-| failover: old primary A unreachable | none on A; `promote` on B after T_fail (SO1) | A's side ends with PostgreSQL stopped within T_fail whatever failed there (operator self-fence, svd's fence at `until`, Pdeathsig, dead host). The operator promotes the most advanced member of the sync key, only after every member has answered (SR). RPO 0 holds within the contract of SO1b 3 |
+| failover: old primary A unreachable | none on A; `promote` on B after T_fail (SO1) | A's side ends with PostgreSQL stopped within T_fail whatever failed there (operator self-fence, svd's fence at `until`, Pdeathsig, dead host). A is fenced first and alone. Only then does the operator take a fresh flush LSN from every member of the sync key and promote the most advanced one (SR, order of SO1b 4). RPO 0 holds within the contract of SO1b 3 |
 | any cold start: crash, killed handover, orderly or unclean reboot | — | f(boot, X) for every X with a `fence` action, so PostgreSQL stays down until its operator calls `unfence` (F1, F1′) |
 | caller restarts with a call in flight | `query{old epoch, call_id}` | the old epoch's entry, `unknown{svd restarted}` if svd restarted too; a new `call` with the same call_id is a new call of the new epoch, so a fence is never skipped (14.3.3) |
 
@@ -2425,7 +2425,7 @@ Theorem G (§3.3 `:844-889`) is about delegated principals. The first text of th
 **Round 4 (B-D2): the bare « lease expired » branch is removed.** Lease expiry alone proves neither that A's fence has completed nor that anyone fenced A. A fence's outcome comes only after S(A), and an operator that is dead fences nothing. SO1 is now two rules:
 
 - **SO1a (switchover, A reachable):** promote B only on a clean `done{stage}` for A, as above. There is no time-based substitute.
-- **SO1b (failover, A unreachable):** promote B only when both conditions below hold.
+- **SO1b (failover, A unreachable):** promote B only when conditions 1 and 2 below hold, checked in the order that 4 sets.
 
   1. **T_fail has elapsed.** Let t₀ be the last renewal of A's lease that B's consensus saw. Then T_fail = `voter.lease`·(1 + ρ) + `handover.max` + S(pg) + ε must have passed since t₀ on B's monotonic clock (round 5, A-E3, B-R3: round 4 omitted `handover.max`).
 
@@ -2473,14 +2473,28 @@ Theorem G (§3.3 `:844-889`) is about delegated principals. The first text of th
 
      **Open item H9 (§12).** Whether to close A7 by a mechanism, for example a proxy or a server extension that refuses to lower `synchronous_commit`. Neither has been opened or designed. Until then, the limit stands as stated.
 
+  4. **The order: fence A, then fresh LSNs, then choose (round 5).** (1) and (2) are steps in this order, and the recipe's test asserts the order:
+     1. **A alone is fenced first.** Promotion waits until T_fail has elapsed for A (1). No member of K is fenced before that point. A member of K fenced while A may still run can hide a commit that A acknowledged through it.
+     2. **Then a fresh flush LSN from every member of K.** Each member's flush LSN must be read **after** step 1 ends. A value published earlier, for example a DCS record from an earlier reconcile tick, does not count.
+     3. **Then choose.** Promote the most advanced member under (2). Refuse if any member is not yet fresh, or reports a flush LSN ahead of the one chosen.
+
+     *Why.* Here is the failure this order prevents, found by openweft in weft-ha-postgresql main and confirmed by an opus review. It was relayed, not read here. When the leader key is missing, the promotion check uses LSNs that members published to the DCS, which can be up to one 5 s tick old. It fences a sync standby before the old primary, and it does not re-read the LSNs after fencing. The loss goes like this:
+     - A loses etcd but keeps running.
+     - Standby B, still reachable by everyone, acknowledges commit X.
+     - Standby C can no longer see A, and decides from B's stale LSN.
+     - C fences B, then promotes itself without X.
+
+     With the order above, A is stopped before any LSN counts. After that, no commit can be acknowledged, so a fresh read sees every acknowledged commit. The operator must never fence B first. This is a caller obligation, like SO1. svd cannot see the order across nodes; it only applies each fence it receives.
+
+     weft's planned fix (its PR 5/5, relayed) has the same three steps. It also checks that the etcd TTL is greater than 2 × the reconcile interval. Until that fix is merged, the deployment does **not** meet SO1b 4.
+
   **What each property rests on.**
   - « Never two primaries » rests on (1), fencing within T_fail, under A6 and A8.
-  - RPO 0 for commits inside the contract rests on (2).
-  - (2) relies on (1) only for commits that A acknowledges **after** the members of K have answered. Whether a member stops streaming from A before it answers is for weft to state; it has not been read here.
+  - RPO 0 for commits inside the contract rests on (2) **taken in the order of (4)**. The LSNs are read after A is fenced, so no commit acknowledged by A is newer than the LSN read.
 
 **Choice and why.** Blocking every promotion until A is confirmed would make a dead host unrecoverable without a human, which is the availability the deployment exists for. So confirmation is required whenever A is reachable (SO1a). When A is not reachable:
 - a fencing bound on A's own side, which svd enforces through the caller's lease (SO1b 1),
-- is paired with weft's all-members, maximum-LSN promotion rule (SO1b 2).
+- is paired with weft's all-members, maximum-LSN promotion rule (SO1b 2), applied with fresh LSNs taken after A's fence (SO1b 4).
 
 That meets « never two primaries », and it meets RPO 0 within the stated contract (SO1b 3).
 
