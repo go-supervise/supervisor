@@ -4,11 +4,20 @@ Status: **DRAFT 18, 2026-12-04 (draft 18 adds §14, requirements only; the rest 
 
 **Changelog, draft 18** (requirements from go-authn/bridge `docs/design/ha.md` §5.6; edit confined to the new §14, this line and a pointer in §12): eight requirements of a PostgreSQL + consensus-operator deployment (H1–H8): handover of the core by re-exec, a persistent fence holder, lifecycle control by another service, oneshots that must not be re-run, probes that report without restarting, staged stop signals to the main process, isolation from instance escalation, and packaging. §14.9 lists, per requirement, the existing decision it conflicts with. **User decision 2026-12-04 on H3: declared actions** (§14.3), conditional on H2 until H2 was adopted the same day: named per-service actions of five kinds (`restart`, `exec`, `fence`, `unfence`, `maint`), called by **services of O** holding a per-action `may_call` right over a core-held action channel (ticket model), so E1 is not widened; option A (a full grant of the database to the operator) is rejected for least privilege. Round 2 (reviews of f6f85e6): this **does** change existing text: it adds act/cur/agen/rec, fences, dirty marks, the Act(k) column (55 cells), a 54-cell action-event table, invariants A1 and A2, a durable action state, the restated I6, HV1 and **Theorem G** (§14.3.7), and the Compile refusals `ErrCallEscalates`, `ErrCallerGranted`, `ErrCallTargetGranted`, `ErrMaintenanceService` [Compile+18]; no existing cell of §3.4, §3.5 or settle changes. Round 3 (reviews of e6e6dcc): call identity keyed by (caller, channel epoch, call_id) with `ErrCallIdReused`; switchover order SO1 (demote or fence confirmed before promote); owner removal of fences and orphaned fences (§14.2), refused during `maint`; `unfence` no longer blocked by a leaked action tree; assumption A4′ and `WarnCallerExposed` (row H14 « cut + assumed »); no leading `-` in parameter alphabets and `ErrParamPosition`; H6 restates SW and V(A). **Decided by the user, 2026-12-04, after round 3:** H2 adopted (H3 no longer conditional); fences never refused (accepted in Quiescing and Handover, never rate-limited; rule « monotone security settings »); Handover and Quiescing bounded below the voter's lease (`handover.max`, `quiesce.max`, `voter.lease`, `ErrBoundAboveLease`; handover expiry aborts to the crash path; callers see `mode{…, deadline}`); H7 `instance.charge = false`. Round 4 (reviews of 71232a2):
 - **Handover bound:** enforced by a SIGKILL watchdog instead of `alarm(2)`. The Go runtime catches SIGALRM and ignores it, and a blocked mask is inherited. The old core execs with an empty mask. New refusal `ErrHandoverWatchdog`.
-- **Fences:** accepted ⇒ persisted. A clean-exit mark and a **boot fence** f(boot, X) after any exit that was not orderly give invariant F1: a fence written but unread is never followed by X running.
+- **Fences:** accepted ⇒ persisted. A **boot fence** f(boot, X) gives invariant F1: a fence written but unread is never followed by X running. Round 4 applied it only after an exit that was not orderly; round 5 applies it on every cold start.
 - **Fence cost:** coalescing makes a repeated fence write nothing and add no outcome entry. Pending outcomes are pinned (`ErrOutcomesTooSmall`).
-- **Caller-loss fence:** `fence.on_caller_loss` and `fence.heartbeat`.
+- **Caller-loss fence:** `fence.on_caller_loss`.
 - **SO1:** split into SO1a, switchover, which needs a clean outcome, and SO1b, failover, which needs T_fail plus the checked synchronous-replication condition SR.
 - **Lease chain:** one checked inequality with recipe defaults (`voter.lease = 45s`).
+
+Round 5 (reviews of 8a39a71):
+- **RPO 0:** the limit is now stated. RPO 0 covers commits made at `on` or `remote_apply`, and a client that lowers `synchronous_commit` falls outside the contract (assumption A7, open item H9). SR is aligned with weft-ha-postgresql: `ANY 1` over a list pinned to the sync key, and promotion of the highest flush LSN after every member answers.
+- **T_fail:** now includes `handover.max`.
+- **Caller-loss fence:** becomes `alive{until}`, so svd fences when the caller's lease ends (assumption A8). `fence.heartbeat` is removed.
+- **Watchdog:** spawned without Pdeathsig; its pid is in HV1.
+- **Boot fence:** applied on every cold start (F1′).
+- **New refusal:** `ErrUnfenceCallerDepends`.
+- **Recipe:** SW(pg) = 0, so Q ≈ 30 s and `quiesce.max` = 35 s.
 
 The other requirements (H1, H4–H6, H8) remain proposals.
 
@@ -1784,7 +1793,7 @@ Nothing. The three items left open in draft 6 were decided on 2026-11-23:
 - **Handover and Quiescing are bounded below the voter's lease** (§14.3.6 « Bounds below the lease »): declared, Compile-checked settings, in one checked inequality with the stop bounds (round 4). On expiry, a SIGKILL watchdog aborts the handover to the crash path. Accepted fences and dirty marks are durable. A fence still unread in the channel is covered by the boot fence (invariant F1). Callers observe the deadline on their action channel.
 - **H7: `instance.charge = false`** per service (§14.7), so a flapping PostgreSQL does not consume the instance budget that would quiesce the operator.
 
-**Draft 18 (§14), open, for the user:** handover by re-exec (H1, option a) and the rewording of « children never outlive svd »; `rerun = forbidden` or not (H4); liveness `action = report` or not (H5); `stop.stages` and `stop.target` (H6).
+**Draft 18 (§14), open, for the user:** handover by re-exec (H1, option a) and the rewording of « children never outlive svd »; `rerun = forbidden` or not (H4); liveness `action = report` or not (H5); `stop.stages` and `stop.target` (H6). **H9** (round 5): RPO 0 under client-lowered `synchronous_commit`. Today it is stated as a limit (assumption A7, §14.3.8 SO1b 3, aligned with weft-ha-postgresql v0.6.0). Closing it by a mechanism, such as a proxy or a server extension, is open.
 
 **Open technical items, all marked *(unverified)* above:**
 
@@ -2290,17 +2299,49 @@ Each refusal leaves the world unchanged, and the caller learns nothing beyond th
 
 #### 14.3.6 Persistence, crash and handover
 
-- **State file.** Fences (with orphaned ones, §14.2), dirty marks, the channel-epoch counter (14.3.3), and the **outcome table** (keyed by (C, e, call_id), the last `call.outcomes` entries per C across its epochs, class T, each with its (target, action, params), answer and outcome) live in one file in the instance state directory (root-owned, 0600), written by write-temp, `fsync`, `rename`, `fsync` of the directory. A fence, unfence or dirty mark is persisted **before** its answer or its effect; an accepted call is persisted before `accepted` is sent (**accepted ⇒ persisted**). A coalesced fence (14.3.4) changes no persisted value and writes nothing. The file also holds a **clean-exit mark**. It is cleared, and persisted, as the first write of every instance start and before a handover's exec. It is set, and persisted, only as the last act of an orderly exit, once Quiescing has emptied every tree **and** read every action channel to empty, applying the fences found there.
-- **Cold start after a crash.** The file is read before the first round. Fences and dirty marks hold; every call_id accepted without an outcome gets `unknown{svd restarted}`. So a crash mid-rewind leaves PostgreSQL fenced and dirty (B-D3), and `boot` does not start it until a `maint` succeeds or the owner clears the mark. A crash between `pre`'s exit and Rs kills PostgreSQL through Pdeathsig (`:1282-1285`), as today; the caller reads `unknown`.
-- **Boot fence (round 4, A-D2, B-D3).** A fence written by a caller and not yet read by the core (in the channel during Handover, or in C's intake queue at a crash) was never accepted, so the state file cannot hold it. Therefore, when the cold start finds the clean-exit mark **unset**, it adds and persists the holder f(boot, X) for every X that declares a `fence` action, **before the first round**. f(boot, X) is a fence like any other (A2: goal(X) = down). It is removed by any caller of X whose `may_call` includes X's `unfence` action, through that call (rule 5 still applies: `ErrDirty` while dirty), or by the owner with `svd unfence X --holder boot`. After an orderly exit, the mark is set and no boot fence is added. **Invariant F1:** *if a caller has written a `fence` for X, then X's service tree is not populated again until a fence caller of X, or the owner, has called `unfence` after that write.* Proof sketch: if the write is read before svd exits, the fence is accepted and persisted (accepted ⇒ persisted) and holds until an `unfence`. If it is not read, svd's exit is not orderly (an orderly exit drains the channels in Quiescing, where `fence` is accepted), so the mark is unset and f(boot, X) holds until an `unfence`. In both cases goal(X) stays down until an `unfence` (A2). The cost is availability only: after a power loss, PostgreSQL waits for its operator to decide its role. That is the intended start state of an HA member.
-- **Caller-loss fence (round 4, B-D2).** A service X may declare `fence.on_caller_loss = [C…]`, a K1 list of callers of X's `fence`, together with `fence.heartbeat` (class T). svd adds and persists f(C, X) by itself, as a **tightening**, in two cases: when C's epoch ends (its tree empties, for any reason) and no new epoch of C has sent its first `alive{}` within `fence.heartbeat`; or when C has sent no `alive{}` record on its channel for `fence.heartbeat`. `alive{}` is not a call and is not counted against `call.rate`. Case one covers an operator that is dead. Case two covers one that is wedged but alive. Neither adds availability, so neither is gated. **[Compile+18]** `ErrHeartbeatAboveLease` unless `fence.heartbeat` < `voter.lease`. If svd is dead, its trees die by Pdeathsig. If the host is dead, nothing runs. So in every failure of A's side, PostgreSQL ends stopped within a bound. SO1's failover branch uses that bound (14.3.8).
+- **State file.** Fences (with orphaned ones, §14.2), dirty marks, the channel-epoch counter (14.3.3), and the **outcome table** (keyed by (C, e, call_id), the last `call.outcomes` entries per C across its epochs, class T, each with its (target, action, params), answer and outcome) live in one file in the instance state directory (root-owned, 0600), written by write-temp, `fsync`, `rename`, `fsync` of the directory. A fence, unfence or dirty mark is persisted **before** its answer or its effect; an accepted call is persisted before `accepted` is sent (**accepted ⇒ persisted**). A coalesced fence (14.3.4) changes no persisted value and writes nothing.- **Cold start after a crash.** The file is read before the first round. Fences and dirty marks hold; every call_id accepted without an outcome gets `unknown{svd restarted}`. So a crash mid-rewind leaves PostgreSQL fenced and dirty (B-D3), and `boot` does not start it until a `maint` succeeds or the owner clears the mark. A crash between `pre`'s exit and Rs kills PostgreSQL through Pdeathsig (`:1282-1285`), as today; the caller reads `unknown`.
+- **Boot fence (round 4, A-D2, B-D3).** A fence written by a caller and not yet read by the core (in the channel during Handover, or in C's intake queue at a crash) was never accepted, so the state file cannot hold it. Therefore **every cold start**, whether orderly or not, adds and persists the holder f(boot, X) for every X that declares a `fence` action, **before the first round** (round 5, A-E5). A handover is not a cold start, and adds none. Round 4 conditioned this on an unclean-exit mark. That left a former primary free to start in its old role after an orderly reboot, while the cluster had failed over, before its operator decided anything. f(boot, X) is a fence like any other (A2: goal(X) = down). It is removed by any caller of X whose `may_call` includes X's `unfence` action, through that call (rule 5 still applies: `ErrDirty` while dirty), or by the owner with `svd unfence X --holder boot`. **Invariant F1:** *if a caller has written a `fence` for X, then X's service tree is not populated again until a fence caller of X, or the owner, has called `unfence` after that write.*
+
+*Proof sketch.* Either the write is read within the same svd process lineage, or it is not.
+- If it is read, the fence is accepted and persisted (accepted ⇒ persisted), and it holds until an `unfence`.
+- If it is not read, the lineage ended: by crash, by the watchdog, or by an exit. The next start is a cold start, so f(boot, X) holds until an `unfence`.
+
+Either way, goal(X) stays down until an `unfence` (A2).
+
+**F1′ (boot).** After any cold start, X does not run until a fence caller or the owner has called `unfence`. So a member's role is always decided by its operator, never by its last state on disk.
+
+**The cost is availability only.** After any reboot, PostgreSQL waits for its operator, and therefore for consensus quorum. Without quorum it must not be primary anyway (review A, round 4, §4). An overrunning handover also costs this.
+
+**[Compile+18] `ErrUnfenceCallerDepends{C, X, path}`** (round 5, A-E6). Refused when a caller holding X's `unfence` reaches X by a `require` path, directly or transitively. Otherwise f(boot, X) would stop, along `require` (§14.2), the only service that can lift it.
+- **Caller-loss fence: svd enforces the caller's lease (round 4 B-D2; round 5 B-R4, A-E3).** A service X may declare `fence.on_caller_loss = [C…]`, a K1 list of callers of X's `fence`.
+
+  **Records.** Each such C sends `alive{until}` on its channel. `until` is the expiry of the lease C holds, as the consensus layer granted it, converted to CLOCK_MONOTONIC. CLOCK_MONOTONIC is the same clock for every process on the host, and it continues across `execve`.
+  - svd clamps `until` to now + `voter.lease`.
+  - It keeps the largest `until` received per C.
+  - `alive{}` is not a call, and is not counted against `call.rate`.
+
+  **When svd fences by itself.** svd adds and persists f(C, X), as a **tightening**, in either case:
+  - CLOCK_MONOTONIC passes C's `until`;
+  - C's epoch ends and no new epoch of C has sent an `until` later than the old one.
+
+  So svd fences X **by itself** when C's lease runs out. That covers an operator that is dead, one that is wedged, and one whose heartbeat goroutine still runs while its lease logic is stuck: a stuck lease stops being renewed, so its `until` stops advancing.
+
+  **Assumption A8, the caller's obligation.** `until` is never later than the lease the consensus layer actually granted. The recipe tests it. A caller that invents `until` voids SO1b, just as an owner's crashing action voids A5.
+
+  **Across a handover.** HV1 carries each caller's `until`. On resume, the new core reads the queued `alive` records first, with the action channels. If the largest `until` has passed, it fences at once. So svd fences at most `handover.max` late (Theorem B), and never fences a caller whose `until` is still in the future.
+
+  **Other failures of A's side.** If svd is dead, its trees die by Pdeathsig. If the host is dead, nothing runs.
+
+  **The bound.** In every failure of A's side, PostgreSQL is stopped by lease expiry + `handover.max` + S(pg). SO1b uses this bound (14.3.8).
+
+  **Availability cost (B-R6).** An operator whose restart takes longer than its remaining lease fences PostgreSQL until the new epoch unfences it. The recipe keeps the operator's restart backoff well below `voter.lease`.
 - **Handover (H1 a).** `svd upgrade` is refused with `ErrActionInProgress` while any act ∈ {pre, stopx, run, maint}, for at most `upgrade.wait` (class T) before it gives up; HV1's state gains act, cur, agen, fences, dirty marks, fwait and the outcome table, and the core's ends of the action channels are among the fds kept (A-D11, B-D3). 
 - **Bounds below the lease (decided by the user, 2026-12-04).** Why: while svd is in Handover or Quiescing it cannot act on a fence, so if either lasted longer than the voter's lease, another node could be promoted while this PostgreSQL still runs. Three instance settings, class T, declared by the owner: `voter.lease`, the shortest lease of any consensus voter among O's services; `handover.max`; `quiesce.max`. **[Compile+18]** `ErrBoundAboveLease{field}` unless `handover.max` < `voter.lease` and `quiesce.max` < `voter.lease`; and `ErrQuiesceBound{need}` unless `quiesce.max` ≥ the computed stop bound of Quiescing (the max over services of SW + stop + kill, §3.6), so a Quiescing whose trees empty never expires. The settings are required as soon as a plan declares a `fence` action.
   - **The lease chain, as one checked inequality (round 4, B-D4).** Write S(X) = SW(X) + stop(X) + kill(X), where stop(X) is `stop.timeout`, or Σ stage timeouts with H6. Write Q = max over services of S(X), the Quiescing stop bound of §3.6. **[Compile+18]** refuses the plan unless
 
-    `handover.max` < `voter.lease`, `fence.heartbeat` < `voter.lease`, and Q ≤ `quiesce.max` < `voter.lease`.
+    `handover.max` < `voter.lease`, and Q ≤ `quiesce.max` < `voter.lease`.
 
-    The errors are `ErrBoundAboveLease{field}`, `ErrHeartbeatAboveLease` and `ErrQuiesceBound{need = Q}`. Their message prints the whole chain with the values computed after the meet, so the owner sees which term to shorten.
+    The errors are `ErrBoundAboveLease{field}` and `ErrQuiesceBound{need = Q}`. Review A (round 4, E3) checked that no sum `quiesce.max` + `handover.max` ≤ `voter.lease` is needed: the two phases never overlap, and fences are applied during Quiescing. Their message prints the whole chain with the values computed after the meet, so the owner sees which term to shorten.
 
     **Recipe defaults (PostgreSQL + operator):**
 
@@ -2311,7 +2352,17 @@ Each refusal leaves the world unchanged, and the caller learns nothing beyond th
     | `kill.timeout` | 5s |
     | operator stop | 5s + `kill.timeout` 2s |
 
-    So SW(pg) ≈ 7s + ε, and Q = S(pg) ≈ 37s + ε. The defaults are `quiesce.max = 40s`, `handover.max = 10s`, `fence.heartbeat = 5s` and `voter.lease = 45s`. A site that keeps a 60 s fast-shutdown stage needs `voter.lease` above roughly 87 s (60 + 15 + 5 + SW). Compile says so; nothing is assumed. The failover time this implies is given under SO1 (14.3.8).
+    The recipe (14.3.2) declares no edge from the operator to `postgresql`, and `ErrUnfenceCallerDepends` forbids a `require` edge. So nothing is stop-dependent on PostgreSQL, and SW(pg) = 0. Round 4 wrote « ≈ 7s », which assumed an edge the recipe does not have (A-E6).
+
+    That gives S(pg) = 25 + 5 = 30 s and S(operator) = 7 s, so Q = 30s + ε. The defaults are:
+
+    | setting | default |
+    |---|---|
+    | `quiesce.max` | 35s |
+    | `handover.max` | 10s |
+    | `voter.lease` | 45s |
+
+    A site that keeps a 60 s fast-shutdown stage needs `voter.lease` above roughly 80 s (60 + 15 + 5). Compile says so; nothing is assumed. The failover time this implies is given under SO1 (14.3.8).
   - **Handover expiry: a SIGKILL watchdog (round 4, A-D1, B-D5).**
 
     *Premise, verified by review A (round 3, §2).* POSIX exec lists « Time left until an alarm clock signal » among the attributes the new image inherits. Linux alarm(2) says « Alarms created by alarm() are preserved across execve(2) ».
@@ -2324,6 +2375,10 @@ Each refusal leaves the world unchanged, and the caller learns nothing beyond th
 
     If it reads EOF, svd died some other way, and it exits.
 
+    *Spawned without Pdeathsig (round 5, A-E4).* Every other child is spawned from the locked spawner thread with Pdeathsig set (`:1295`), and the parent-death signal is sent when the parent **thread** ends (man7, PR_SET_PDEATHSIG(2const), as quoted by review A, round 4). `execve` ends every thread except its caller, so a watchdog spawned like the others would be killed by the very exec it guards. The watchdog is therefore spawned **without** Pdeathsig. It needs none, because it exits on EOF.
+
+    *Reaped by the new core.* Its pid is part of HV1's state. The new core reaps it after sending the byte, so an upgrade leaves no zombie.
+
     *Why SIGKILL.* SIGKILL cannot be caught, blocked or ignored. Its delivery depends on neither the Go runtime's handlers nor the inherited mask nor the disposition, which settles A-D1 and B-D5 together.
 
     *The mask, all the same.* The old core also calls `execve` from a thread whose signal mask it has emptied, so that the new core does not start with SIGTERM or SIGCHLD blocked.
@@ -2333,10 +2388,10 @@ Each refusal leaves the world unchanged, and the caller learns nothing beyond th
     *On expiry.* The kill is the **defined crash path** of §5.1:
     - trees die by Pdeathsig;
     - accepted fences and dirty marks are durable (accepted ⇒ persisted);
-    - the clean-exit mark is unset, so the cold start adds the boot fence (F1);
+    - the next start is a cold start, so it adds the boot fence (F1);
     - every unfinished call reads `unknown{svd restarted}`.
 
-    *Test `TestHandoverWatchdog` (P1).* The new core is stalled after runtime init and before resume. The test asserts that svd is killed within `handover.max` + ε, with SIGALRM, SIGTERM and SIGCHLD blocked in the inherited mask, and that X then stays down under f(boot, X).
+    *Test `TestHandoverWatchdog` (P1).* The new core is stalled after runtime init and before resume. The test asserts that svd is killed within `handover.max` + ε, with SIGALRM, SIGTERM and SIGCHLD blocked in the inherited mask, that the watchdog is still alive after the exec, and that X then stays down under f(boot, X). A second case lets the resume succeed and asserts that the new core reaps the watchdog.
   - **Quiescing expiry.** The trees still populated at `quiesce.max` can only be Leaked ones (by `ErrQuiesceBound`). svd records `quiesce.expired{services}` in the audit log and stays in Quiescing, as Leaked services do. Fences hold throughout.
   - **What the caller observes.** On entering Handover or Quiescing, the core writes `mode{handover|quiescing, deadline}` on every action channel, before the exec or the first stop; `deadline` is now + `handover.max` or `quiesce.max`. After a handover it writes `mode{running}`, the first record of the new core. The operator steps down (it stops renewing its lease, so another voter can take over) when it reads `mode{quiescing, …}`, when the deadline passes without `mode{running}`, or when the channel reaches EOF (svd died, so the operator is dying too). It never needs to poll svd to learn this.
 - **Plan load during an action (round 3).** A plan load that changes X's definition, the action of `cur`, its O, or the calling service C is refused with `ErrActionInProgress` while act(X) ∈ {pre, stopx, run, maint}. Fences and dirty marks across plan loads follow §14.2 (orphaned fences, `ErrFencedServiceRemoved`).
@@ -2361,8 +2416,8 @@ Theorem G (§3.3 `:844-889`) is about delegated principals. The first text of th
 | svd crashes or is upgraded mid-rewind | — | upgrade refused while act = maint; after a crash, fence and dirty reloaded, outcome `unknown{svd restarted}` |
 | planned switchover, healthy standby | **first** `demote{conninfo}` (or `fence`) on the old primary A; **then**, once SO1 holds, `promote` on the new primary B | `demote` = `pre` writes `standby.signal`, then Rs; its outcome comes after A's stop, with the stop stage. Only a `done{stage}` with a clean stage confirms A has stopped accepting writes; then `promote` on B: outcome `done`, or `unknown` (read B's role before any further step) |
 | crash of an unfenced standby | — | `standby.signal` stays in the data directory until promotion (warm-standby page), so `boot` restarts it as a standby |
-| failover: old primary A unreachable | none on A; `promote` on B after T_fail (SO1) | A's side ends with PostgreSQL stopped within T_fail whatever failed there (operator self-fence, caller-loss fence, Pdeathsig, dead host); B also checks the synchronous-replication condition SR before it promotes |
-| svd crashes, or its handover is killed, with a fence unread in the channel | — | clean-exit mark unset → f(boot, X) for every X with a `fence` action; PostgreSQL stays down until its operator calls `unfence` (F1) |
+| failover: old primary A unreachable | none on A; `promote` on B after T_fail (SO1) | A's side ends with PostgreSQL stopped within T_fail whatever failed there (operator self-fence, svd's fence at `until`, Pdeathsig, dead host). The operator promotes the most advanced member of the sync key, only after every member has answered (SR). RPO 0 holds within the contract of SO1b 3 |
+| any cold start: crash, killed handover, orderly or unclean reboot | — | f(boot, X) for every X with a `fence` action, so PostgreSQL stays down until its operator calls `unfence` (F1, F1′) |
 | caller restarts with a call in flight | `query{old epoch, call_id}` | the old epoch's entry, `unknown{svd restarted}` if svd restarted too; a new `call` with the same call_id is a new call of the new epoch, so a fence is never skipped (14.3.3) |
 
 **SO1 (switchover order, round 3, B-N2).** A caller calls `promote` on node B only after it holds, for the old primary A, an outcome `done{stage}` of `demote` or `fence` whose stage is **clean** (`stop.signal`, or with H6 a stage before the immediate-shutdown signal; never `kill`). `unknown`, `failed`, a refusal or a missing reply for A is **not** a confirmation. SO1 spans two nodes, so no single svd can enforce it: it is an **obligation of the caller** (the operator), stated here so that the recipe and its tests check it, and svd's part is to report the stop stage in the outcome, which it does (14.3.5 b, column XE).
@@ -2372,31 +2427,62 @@ Theorem G (§3.3 `:844-889`) is about delegated principals. The first text of th
 - **SO1a (switchover, A reachable):** promote B only on a clean `done{stage}` for A, as above. There is no time-based substitute.
 - **SO1b (failover, A unreachable):** promote B only when both conditions below hold.
 
-  1. **T_fail has elapsed.** Let t₀ be the last renewal of A's lease that B's consensus saw. Then T_fail = `voter.lease`·(1 + ρ) + `fence.heartbeat` + S(pg) + ε must have passed since t₀ on B's monotonic clock.
+  1. **T_fail has elapsed.** Let t₀ be the last renewal of A's lease that B's consensus saw. Then T_fail = `voter.lease`·(1 + ρ) + `handover.max` + S(pg) + ε must have passed since t₀ on B's monotonic clock (round 5, A-E3, B-R3: round 4 omitted `handover.max`).
 
-     T_fail bounds every way A's side can end:
-     - operator alive: it loses its lease and fences, so the stop takes at most S(pg);
-     - operator dead, or wedged: the caller-loss fence fires within `fence.heartbeat` (14.3.6), then S(pg);
+     T_fail bounds every way A's side can end. A's lease ends by t₀ + `voter.lease`·(1+ρ) under A6, and so does the `until` that svd holds (A8). Then:
+     - operator alive and correct: it fences at lease loss;
+     - operator dead, wedged, or with stuck lease logic: svd fences by itself when `until` passes (caller-loss fence, 14.3.6);
+     - in both cases, a fence that arrives during a Handover is applied at most `handover.max` later, and X stops within S(pg);
      - svd dead: PostgreSQL dies by Pdeathsig;
      - host dead: nothing runs.
 
-     ρ is the clock-drift bound that the consensus layer's lease protocol already assumes (**assumption A6**, the consensus layer's own, not svd's). With the defaults, T_fail ≈ 45 + 5 + 37 s ≈ 87 s.
-  2. **The synchronous-replication condition SR holds, checked rather than assumed.**
-     - Every node runs `synchronous_commit` ≥ `on`.
-     - The consensus layer records the synchronous set Σ.
-     - A's `synchronous_standby_names` requires an acknowledgement from **every** member of Σ (k = |Σ|; Σ = {B} is Patroni's single-synchronous-standby pattern).
-     - Σ is changed only through the consensus layer, before A's setting changes: shrinking Σ is recorded first, and growing it is recorded last.
-     - B ∈ Σ at t₀.
+     ρ is the clock-drift bound that the consensus layer's lease protocol already assumes (**assumption A6**, the consensus layer's own, not svd's). With the defaults, T_fail ≈ 45 + 10 + 30 s + ε ≈ 85 s + ε.
+  2. **The synchronous-replication rule SR, as weft-ha-postgresql implements it (round 5, A-E2, B-R2).** This text states the operator's contract. It does not add a separate rule.
 
-     With k < |Σ|, a commit could be acknowledged by a member other than B, and B could be promoted without it. So `ANY k` with k < |Σ| is refused.
+     *Source.* The weft facts below are from weft-ha-postgresql main and PR 16 head `a38a4a3`. The openweft session read them and relayed them; this round did not open that code.
+     - **The list.** The operator writes only `ANY 1 ("a", "b", …)`, with names quoted (`internal/postgres/postgres.go:382`). It never writes `FIRST`, and it rejects `*`.
+     - **The sync key.** The list is pinned to the members of a durable **sync key** K, which is always a superset of the list. To grow, K changes first and then PostgreSQL. To shrink, PostgreSQL changes first and then K, and PR 16 waits until `pg_stat_replication` shows the removed standby as async.
+     - **Promotion** (`internal/reconcile/reconcile.go:426-481`) requires an answer from **every** member of K, and promotes the member with the highest flush LSN. If one member does not answer, nobody is promoted.
 
-     Each operator reads its local `pg_settings` at start and refuses to run, `ErrNotSynchronous`, when its node's values do not meet SR. B's operator also reads its own `pg_stat_wal_receiver` state, and promotes only if B was streaming from A at t₀ and has replayed everything it received.
+     *Why this, and not « k = |Σ| ».* PostgreSQL 17 §19.6.2 (opened):
+     - `num_sync` is « the number of synchronous standbys that transactions need to wait for replies from »;
+     - « The special entry `*` matches any standby name »;
+     - « There is no mechanism to enforce uniqueness of standby names ».
 
-  Under SR, a commit on A is acknowledged to a client only after every member of Σ, B included, has flushed it *(PostgreSQL's synchronous-replication documentation and Patroni's synchronous mode, not reopened in this round)*. Suppose A is still up after T_fail, which is what (1) forbids. Once B has stopped streaming from it, A can acknowledge no commit, so no acknowledged commit is missing from B. So RPO 0 rests on (2) and does not depend on timing.
+     Under `ANY 1` over a list ⊆ K, every commit acknowledged at `on` or `remote_apply` is flushed on at least one member of K (§19.5.1, quoted below). So the most advanced member of K, chosen after **all** of K have answered, holds every such commit. Round 4's « the promoted standby B ∈ Σ » is replaced by this. B is not chosen in advance; it is the maximum.
 
-  « Never two primaries » rests on (1): fencing within T_fail. (2) is the defence in depth that keeps RPO 0 even if A6 is violated.
+     The flush position comes from each member's answer to the operator. Round 4 named `pg_stat_wal_receiver` for a replay check. Review B (round 4, R5) found that view has no replay column, so that sentence is withdrawn.
 
-**Choice and why.** Blocking every promotion until A is confirmed would make a dead host unrecoverable without a human, which is the availability the deployment exists for. So confirmation is required whenever A is reachable (SO1a). When A is not reachable, a fencing bound that svd guarantees on A's own side (SO1b 1) is paired with a checked replication condition (SO1b 2). That meets both of the user's requirements: RPO 0, and never two primaries.
+  3. **The limit of RPO 0, stated (round 5, A-E1, B-R1).** PostgreSQL 17 §19.5.1 (opened):
+     - « When set to `on`, commits wait until replies from the current synchronous standby(s) indicate they have received the commit record of the transaction and flushed it to durable storage ».
+     - « This parameter can be changed at any time; the behavior for any one transaction is determined by the setting in effect when it commits … issue `SET LOCAL synchronous_commit TO OFF` within the transaction ».
+
+     §19.6.2 adds: « individual transactions can be configured not to wait for replication by setting the synchronous_commit parameter to `local` or `off` ».
+
+     PostgreSQL's privileges cannot forbid this. §5.8 says the `SET` privilege on a parameter is « meaningless except for parameters that would normally require superuser privilege to set ». §19.5.1 states no such restriction for `synchronous_commit`, though the operator should confirm it against `pg_settings.context`.
+
+     **The contract** is weft's v0.6.0 decision, as relayed:
+     - **RPO 0 covers the commits made at `synchronous_commit` = `on` or `remote_apply`.**
+     - The leader sets `on` server-wide (`remote_apply` is also accepted) and checks that it is in force. `off`, `local` and `remote_write` are not RPO 0.
+     - Overrides per role or database in `pg_db_role_setting` are logged and counted in a metric.
+     - A session or transaction that lowers the setting is **outside the contract**, because no server setting can prevent it.
+
+     This is **assumption A7**, on client software. Round 4's « RPO 0 rests on (2) and does not depend on timing » is **withdrawn**.
+
+     §26.2.8.4, as quoted by review A, adds one more limit. A commit can be visible to A's own readers before a standby has it. RPO 0 is therefore meant in the sense of acknowledged commits.
+
+     **Open item H9 (§12).** Whether to close A7 by a mechanism, for example a proxy or a server extension that refuses to lower `synchronous_commit`. Neither has been opened or designed. Until then, the limit stands as stated.
+
+  **What each property rests on.**
+  - « Never two primaries » rests on (1), fencing within T_fail, under A6 and A8.
+  - RPO 0 for commits inside the contract rests on (2).
+  - (2) relies on (1) only for commits that A acknowledges **after** the members of K have answered. Whether a member stops streaming from A before it answers is for weft to state; it has not been read here.
+
+**Choice and why.** Blocking every promotion until A is confirmed would make a dead host unrecoverable without a human, which is the availability the deployment exists for. So confirmation is required whenever A is reachable (SO1a). When A is not reachable:
+- a fencing bound on A's own side, which svd enforces through the caller's lease (SO1b 1),
+- is paired with weft's all-members, maximum-LSN promotion rule (SO1b 2).
+
+That meets « never two primaries », and it meets RPO 0 within the stated contract (SO1b 3).
 
 ### 14.4 H4 — Oneshots gated on a condition (pg_rewind, re-clone)
 
