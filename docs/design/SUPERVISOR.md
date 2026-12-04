@@ -19,6 +19,16 @@ Round 5 (reviews of 8a39a71):
 - **New refusal:** `ErrUnfenceCallerDepends`.
 - **Recipe:** SW(pg) = 0, so Q ≈ 30 s and `quiesce.max` = 35 s.
 
+Round 6 (reviews of e4768fe):
+- **Unfence after a cold start:** rule 5 accepts the operator's `unfence` when f(boot, X) alone is present, and removes f(boot, X) with the caller's fence (A-D1).
+- **Leaving a fence as a standby:** `unfence` gains an optional `pre`, run while X is still fenced. The recipe's `pre` writes `standby.signal`, so every exit from a fence starts PostgreSQL in recovery. F1′ is restated, and the full-cluster bootstrap is in 14.3.8 (A-D2).
+- **Sync-key shrink:** the tick-C condition is added, citing weft (B-N1).
+- **Timeline:** members announce, and are compared by, (timeline, LSN). Weft PR 5/5, pending (B-N2).
+- **Clock:** `until` and the watchdog use CLOCK_BOOTTIME, which counts suspend. svd refuses a caller in another time namespace with `ErrTimeNamespace` (B-N3, A-D6).
+- **Epoch end:** svd fences at the old `until`, never at the epoch end (A-D3, B-N4).
+- **SO1b 4 step 3:** the refusal that could never fire becomes a re-read before `promote` (A-D4, B-N5).
+- **Standby names:** assumption A9, replication authentication (A-D5).
+
 The other requirements (H1, H4–H6, H8) remain proposals.
 
 **Changelog, draft 17** (review of PR #5 at bc1e16a; edit confined to §3.8 Gate 1): the product search of pairs does not close on any plan with N ≥ 2 (measured: 60 321 to 92 243 one-copy states and the pair cap of 300 000 reached, `exhaustive=false` on every plan), so it is a smoke test by draft 16's own rule. Gate 1 becomes **Theorem U**, an unwinding check (the unwinding theorem of Goguen–Meseguer and Rushby's 1992 formulation; neither text was reopened for this draft, and the proof below stands on its own) that costs one pass over the **one-copy** graph instead of its square, implies Theorem G item 1, and closes per service (N = 1: 25 932 states × 30 inputs = 777 960 cases, 0.26 s, measured); N ≥ 2 is covered by **Theorem C**, frame lemmas checked exhaustively on bounded neighbourhoods, which compose under `Compile`'s structure. The three red witnesses stay red under U on a partial graph (a red of U is local and needs no closure); the abstraction must add the stale-generation inputs it currently drops.
@@ -2175,7 +2185,7 @@ A service X declares **named actions** (definition authority, table D of §1.7; 
 | `restart` | optional `pre` action process; when it exits 0 and its tree is empty, X's Rs cell (Starting/Ready × Rs = stopwait(restart)); outcome at the end of that stop | X ∈ {Starting, Ready}, at the call and again when `pre`'s tree is empty |
 | `exec` | one action process; X untouched by svd | X = Ready for the whole run |
 | `fence` | adds the caller's persistent fence f(caller, X) (H2): goal(X) = down; outcome when X's tree is empty | none: accepted in every state |
-| `unfence` | removes f(caller, X) | the caller holds f(caller, X), and X is not dirty |
+| `unfence` | optional `pre` action process, run while X is still fenced; when it exits 0 and its tree is empty, removes f(caller, X) and f(boot, X) (round 6, A-D1, A-D2). If `pre` fails, both fences stay and the outcome is `failed{pre}` | the caller holds f(caller, X) or f(boot, X); X is not dirty; with a `pre`, X's tree is empty |
 | `maint` | runs a declared maintenance oneshot O **under the caller's own fence**; marks X **dirty** before O starts, clears it only when O reaches Done | the caller holds f(caller, X); X's tree is empty |
 
 **Parameters.** An action may declare at most 8 `param`s, each with a **typed domain** of §1.6 (`:260-271`): integer intervals, enumerations, and string domains with a restricted alphabet; a free-form string is `ErrUntypedParam`. Three alphabets are added for this use: `host` (a DNS name: dot-separated labels `[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?`, at most 253 bytes; or an IPv4 dotted quad; or an IPv6 address in RFC 4291 §2.2 text form, hexadecimal digits, `:` and an optional trailing dotted quad, **without** brackets or a zone id, which is refused), `ident` (`[a-z_][a-z0-9_]{0,62}`) and `port` (1–65535). **No parameter alphabet admits a leading `-`** (round 3, A-N6, B-N5), and this is a rule on every string domain used by a `param`, checked at Compile on the domain and by the core on the value. A value is checked against its domain by the core before any effect (`ErrParamDomain{param}`, a refusal). A value is substituted into an argv element of the action's exec, either alone or into a **fixed template** declared in the recipe (`"host={h} port={p} user={u} dbname=postgres"`); since none of the three alphabets contains a space, `=`, a quote or a backslash, a value cannot add a key to a libpq conninfo string. **Position rule [Compile+18]:** an argv element that contains a substitution is either an option with an attached value, `--name={…}` or `--name=<template>` (the value cannot become a second option), or it comes **after a literal `--` element** in the argv; otherwise `ErrParamPosition{action, index}`. The leading-`-` rule and the position rule are independent, so a program that does not honour `--` is still protected by the first. `ErrParamInShell` (§1.6) applies unchanged. Secrets are never parameters: a password comes from a file X's account owns (a libpq passfile), or from §6 credentials.
@@ -2191,7 +2201,7 @@ For PostgreSQL (paths illustrative):
 ```hcl
 service "postgresql" {
   action "fence"   { kind = "fence" }
-  action "unfence" { kind = "unfence" }
+  action "unfence" { kind = "unfence" pre = ["/usr/lib/weft-ha/write-standby-signal"] timeout = "10s" }
   action "demote"  { kind = "restart" pre = ["/usr/lib/weft-ha/write-standby-signal", "--", "{conninfo}"] timeout = "10s"
                      param "conninfo" { template = "host={h} port={p} user={u}" h = host  p = port  u = ident } }
   action "promote" { kind = "exec" exec = ["/usr/lib/postgresql/17/bin/pg_ctl", "promote", "-D", "/var/lib/postgresql/17/main"] timeout = "60s" }
@@ -2243,7 +2253,7 @@ Each refusal leaves the world unchanged, and the caller learns nothing beyond th
    - `restart`, `exec`, `maint`: act(X) ≠ none → `ErrActionBusy`; `unfence`: act(X) = `maint` → `ErrActionBusy` (it touches no tree, so it is accepted in pre, stopx, run and aleaked; round 3, A-N3: a leaked action tree no longer blocks unfence. In aleaked, its outcome is `done{action tree still leaked}`, so the caller knows a process with X's uid survives). **One action at a time per service; a second call is refused, never queued.** `fence` is the one exception: it is accepted while a `restart` or `exec` action is in progress and **preempts** it (the action tree is stopped, outcome `unknown(preempted)`), because a voter that has lost its lease must be able to stop its node at once; a `fence` during `maint` adds a fence and does not stop O;
    - `restart`, `exec`: any fence on X, or dirty(X) → `ErrFenced`;
    - `maint`: f(C, X) absent → `ErrNotFenced`;
-   - `unfence`: f(C, X) absent → `ErrNotFenced`; dirty(X) → `ErrDirty`;
+   - `unfence`: f(C, X) and f(boot, X) both absent → `ErrNotFenced`; dirty(X) → `ErrDirty`. An accepted `unfence` by C removes **both** f(C, X) and f(boot, X), and no other holder's fence (round 6, A-D1). An `unfence` with a `pre` (14.3.6 « Leaving a fence as a standby ») is busy like `restart`: act(X) ≠ none → `ErrActionBusy`;
 6. **state:** the Act column (14.3.5 a).
 
 **Fences are never refused (decided by the user, 2026-12-04).** A `fence` only removes availability, is idempotent (a second fence by the same holder adds nothing and writes nothing), and is what a voter that has lost its lease must be able to do at once (A-N5, B-N4). By the fleet rule « **monotone security settings** » (a change that only tightens may always be applied; only a loosening is gated), `fence` is exempt from rule 2 (rate) and rule 4 (mode); after rule 1 (right) and rule 3 (it has no parameters), it is accepted in every mode and state. During **Quiescing** it is applied as in Running: persisted, then goal(X) = down, which Quiescing gives anyway, and it outlives Quiescing (H2). During **Handover** no event is dequeued, so the record waits in the action channel, whose fds travel across the exec (HV1); the new core reads the action channels **first** on resume, before any other source, and applies the fence then. The answer therefore comes within `handover.max` (14.3.6). If the handover aborts instead, the fence was **never accepted**, so it is not in the state file: the crash path stops X, and the cold start holds X down by the **boot fence** (14.3.6, invariant F1), so a fence lost in the channel is never followed by X running again (round 4, A-D2, B-D3). `unfence` is a loosening and keeps every refusal (rules 2, 4, 5).
@@ -2300,7 +2310,7 @@ Each refusal leaves the world unchanged, and the caller learns nothing beyond th
 #### 14.3.6 Persistence, crash and handover
 
 - **State file.** Fences (with orphaned ones, §14.2), dirty marks, the channel-epoch counter (14.3.3), and the **outcome table** (keyed by (C, e, call_id), the last `call.outcomes` entries per C across its epochs, class T, each with its (target, action, params), answer and outcome) live in one file in the instance state directory (root-owned, 0600), written by write-temp, `fsync`, `rename`, `fsync` of the directory. A fence, unfence or dirty mark is persisted **before** its answer or its effect; an accepted call is persisted before `accepted` is sent (**accepted ⇒ persisted**). A coalesced fence (14.3.4) changes no persisted value and writes nothing.- **Cold start after a crash.** The file is read before the first round. Fences and dirty marks hold; every call_id accepted without an outcome gets `unknown{svd restarted}`. So a crash mid-rewind leaves PostgreSQL fenced and dirty (B-D3), and `boot` does not start it until a `maint` succeeds or the owner clears the mark. A crash between `pre`'s exit and Rs kills PostgreSQL through Pdeathsig (`:1282-1285`), as today; the caller reads `unknown`.
-- **Boot fence (round 4, A-D2, B-D3).** A fence written by a caller and not yet read by the core (in the channel during Handover, or in C's intake queue at a crash) was never accepted, so the state file cannot hold it. Therefore **every cold start**, whether orderly or not, adds and persists the holder f(boot, X) for every X that declares a `fence` action, **before the first round** (round 5, A-E5). A handover is not a cold start, and adds none. Round 4 conditioned this on an unclean-exit mark. That left a former primary free to start in its old role after an orderly reboot, while the cluster had failed over, before its operator decided anything. f(boot, X) is a fence like any other (A2: goal(X) = down). It is removed by any caller of X whose `may_call` includes X's `unfence` action, through that call (rule 5 still applies: `ErrDirty` while dirty), or by the owner with `svd unfence X --holder boot`. **Invariant F1:** *if a caller has written a `fence` for X, then X's service tree is not populated again until a fence caller of X, or the owner, has called `unfence` after that write.*
+- **Boot fence (round 4, A-D2, B-D3).** A fence written by a caller and not yet read by the core (in the channel during Handover, or in C's intake queue at a crash) was never accepted, so the state file cannot hold it. Therefore **every cold start**, whether orderly or not, adds and persists the holder f(boot, X) for every X that declares a `fence` action, **before the first round** (round 5, A-E5). A handover is not a cold start, and adds none. Round 4 conditioned this on an unclean-exit mark. That left a former primary free to start in its old role after an orderly reboot, while the cluster had failed over, before its operator decided anything. f(boot, X) is a fence like any other (A2: goal(X) = down). It is removed by any caller of X whose `may_call` includes X's `unfence` action, through that call: rule 5 accepts the `unfence` when f(boot, X) alone is present and removes f(boot, X) together with the caller's own fence (round 6, A-D1; `ErrDirty` still applies while dirty). The owner can also remove it with `svd unfence X --holder boot`. So after a planned reboot of every site, each operator lifts its node's boot fence with its own `unfence`. No human is needed. **Invariant F1:** *if a caller has written a `fence` for X, then X's service tree is not populated again until a fence caller of X, or the owner, has called `unfence` after that write.*
 
 *Proof sketch.* Either the write is read within the same svd process lineage, or it is not.
 - If it is read, the fence is accepted and persisted (accepted ⇒ persisted), and it holds until an `unfence`.
@@ -2308,21 +2318,27 @@ Each refusal leaves the world unchanged, and the caller learns nothing beyond th
 
 Either way, goal(X) stays down until an `unfence` (A2).
 
-**F1′ (boot).** After any cold start, X does not run until a fence caller or the owner has called `unfence`. So a member's role is always decided by its operator, never by its last state on disk.
+**F1′ (boot).** After any cold start, X does not run until a fence caller or the owner has called `unfence`. With the recipe's `unfence` below, X then always starts as a standby, so its role is decided by its operator, never by its last state on disk.
+
+**Leaving a fence as a standby (round 6, A-D2).** Round 5's F1′ was false: `unfence` let `boot` start PostgreSQL in its on-disk role, and `demote`, a `restart`, is refused under any fence (rule 5). So a former primary rebooted after a failover came back writable. The fix is the optional `pre` of `unfence` (14.3.1). It runs in the action tree while X is still fenced, and the fences are removed only after it exits 0. The recipe declares one `unfence` action, and its `pre` writes `standby.signal`. So **every** exit from a fence starts PostgreSQL in recovery. No path leaves a fence as a primary. A primary exists only after an explicit `promote` (kind `exec`, X = Ready), which an operator calls under SO1 or SO1b. The `pre` phase uses the Act cells of `restart`'s `pre` (14.3.5); only the step at its exit 0 differs (remove the fences, instead of Rs). That changes no other cell, and the recount of the cell table is left to P1.
+
+PostgreSQL 17 §26.2, the log-shipping standby page opened in round 1, is the source for « `standby.signal` keeps the server in recovery ». Under its standby loop, a standby without `primary_conninfo` replays the WAL in its own `pg_wal` and then waits. Its position is `pg_last_wal_replay_lsn()`, which « if recovery is still in progress … will increase monotonically ». `pg_last_wal_receive_lsn()` returns `NULL` « if streaming replication is disabled, or if it has not yet started » (§9.28.4, Table 9.96, opened). So the bootstrap in 14.3.8 reads the replay position, and only once it has stopped advancing.
 
 **The cost is availability only.** After any reboot, PostgreSQL waits for its operator, and therefore for consensus quorum. Without quorum it must not be primary anyway (review A, round 4, §4). An overrunning handover also costs this.
 
 **[Compile+18] `ErrUnfenceCallerDepends{C, X, path}`** (round 5, A-E6). Refused when a caller holding X's `unfence` reaches X by a `require` path, directly or transitively. Otherwise f(boot, X) would stop, along `require` (§14.2), the only service that can lift it.
 - **Caller-loss fence: svd enforces the caller's lease (round 4 B-D2; round 5 B-R4, A-E3).** A service X may declare `fence.on_caller_loss = [C…]`, a K1 list of callers of X's `fence`.
 
-  **Records.** Each such C sends `alive{until}` on its channel. `until` is the expiry of the lease C holds, as the consensus layer granted it, converted to CLOCK_MONOTONIC. CLOCK_MONOTONIC is the same clock for every process on the host, and it continues across `execve`.
+  **Records.** Each such C sends `alive{until}` on its channel. `until` is the expiry of the lease C holds, as the consensus layer granted it, converted to **CLOCK_BOOTTIME** (round 6, B-N3).
   - svd clamps `until` to now + `voter.lease`.
-  - It keeps the largest `until` received per C.
+  - It keeps the largest `until` received per C, **across C's epochs**.
   - `alive{}` is not a call, and is not counted against `call.rate`.
 
-  **When svd fences by itself.** svd adds and persists f(C, X), as a **tightening**, in either case:
-  - CLOCK_MONOTONIC passes C's `until`;
-  - C's epoch ends and no new epoch of C has sent an `until` later than the old one.
+  *Why CLOCK_BOOTTIME.* clock_gettime(2) (man7, opened) says CLOCK_MONOTONIC « does not count time that the system is suspended ». CLOCK_BOOTTIME is « identical to CLOCK_MONOTONIC, except that it also includes any time that the system is suspended » (since Linux 2.6.39). Round 5 used CLOCK_MONOTONIC. If a host was suspended for longer than T_fail, svd found `until` still in the future on resume, and PostgreSQL ran beside the promoted B. With CLOCK_BOOTTIME, the first comparison after resume finds `until` passed and fences. Both clocks are « nonsettable » and system-wide, so they continue across `execve`. The page says nothing about a hypervisor pause that the guest kernel does not see as a suspend. That case is put under A6, the consensus layer's own clock assumption, which a paused VM breaks for the lease protocol too.
+
+  *Same time namespace (round 6, A-D6).* time_namespaces(7) (man7, opened): « Time namespaces virtualize the values of two system clocks », CLOCK_MONOTONIC and CLOCK_BOOTTIME, by a per-namespace offset; `/proc/PID/ns/time` identifies a process's namespace. A caller in another time namespace would send an `until` that svd's clock reads with a different offset. So at `hello`, svd compares the device and inode of `/proc/<C's pid>/ns/time` with its own, and refuses the channel with `ErrTimeNamespace` if they differ. C's main process is svd's own child, and svd does not reap it before the check, so its pid cannot be reused meanwhile. A caller that cannot connect never sends `alive`, so it never unfences, and its fences stay.
+
+  **When svd fences by itself.** svd adds and persists f(C, X), as a **tightening**, when CLOCK_BOOTTIME passes the largest `until` received from C, in any epoch. The end of an epoch does nothing by itself (round 6, A-D3, B-N4). If C restarts and its new epoch sends a later `until` before the old one passes, svd does not fence. If no new epoch has done so by the old `until`, svd fences at that moment, not at the epoch end.
 
   So svd fences X **by itself** when C's lease runs out. That covers an operator that is dead, one that is wedged, and one whose heartbeat goroutine still runs while its lease logic is stuck: a stuck lease stops being renewed, so its `until` stops advancing.
 
@@ -2371,7 +2387,7 @@ Either way, goal(X) stays down until an `unfence` (A2).
 
     *Mechanism.* Before its `execve`, the old core starts a **watchdog**: svd re-executed as `svd __handover-watchdog <pid> <handover.max>`. It holds the read end of a pipe whose write end is among the fds the exec keeps (HV1). The watchdog does only two things:
     1. If it reads one byte, sent by the new core after it has resumed (HV1–HV3 checked, action channels read), it exits.
-    2. If `handover.max` passes on CLOCK_MONOTONIC without that byte, it sends `kill(pid, SIGKILL)` and exits.
+    2. If `handover.max` passes on CLOCK_BOOTTIME (round 6, as for `until`) without that byte, it sends `kill(pid, SIGKILL)` and exits.
 
     If it reads EOF, svd died some other way, and it exits.
 
@@ -2417,7 +2433,8 @@ Theorem G (§3.3 `:844-889`) is about delegated principals. The first text of th
 | planned switchover, healthy standby | **first** `demote{conninfo}` (or `fence`) on the old primary A; **then**, once SO1 holds, `promote` on the new primary B | `demote` = `pre` writes `standby.signal`, then Rs; its outcome comes after A's stop, with the stop stage. Only a `done{stage}` with a clean stage confirms A has stopped accepting writes; then `promote` on B: outcome `done`, or `unknown` (read B's role before any further step) |
 | crash of an unfenced standby | — | `standby.signal` stays in the data directory until promotion (warm-standby page), so `boot` restarts it as a standby |
 | failover: old primary A unreachable | none on A; `promote` on B after T_fail (SO1) | A's side ends with PostgreSQL stopped within T_fail whatever failed there (operator self-fence, svd's fence at `until`, Pdeathsig, dead host). A is fenced first and alone. Only then does the operator take a fresh flush LSN from every member of the sync key and promote the most advanced one (SR, order of SO1b 4). RPO 0 holds within the contract of SO1b 3 |
-| any cold start: crash, killed handover, orderly or unclean reboot | — | f(boot, X) for every X with a `fence` action, so PostgreSQL stays down until its operator calls `unfence` (F1, F1′) |
+| any cold start: crash, killed handover, orderly or unclean reboot | `unfence` | f(boot, X) for every X with a `fence` action, so PostgreSQL stays down until its operator calls `unfence` (F1, F1′). The operator's `unfence` is accepted with f(boot, X) alone (rule 5). Its `pre` writes `standby.signal`, so PostgreSQL starts as a standby, whatever its role before (round 6, A-D1, A-D2) |
+| cold start of the whole cluster (planned reboot of every site) | `unfence` on every member, then `promote` on one | see « Full-cluster bootstrap » below |
 | caller restarts with a call in flight | `query{old epoch, call_id}` | the old epoch's entry, `unknown{svd restarted}` if svd restarted too; a new `call` with the same call_id is a new call of the new epoch, so a fence is never skipped (14.3.3) |
 
 **SO1 (switchover order, round 3, B-N2).** A caller calls `promote` on node B only after it holds, for the old primary A, an outcome `done{stage}` of `demote` or `fence` whose stage is **clean** (`stop.signal`, or with H6 a stage before the immediate-shutdown signal; never `kill`). `unknown`, `failed`, a refusal or a missing reply for A is **not** a confirmation. SO1 spans two nodes, so no single svd can enforce it: it is an **obligation of the caller** (the operator), stated here so that the recipe and its tests check it, and svd's part is to report the stop stage in the outcome, which it does (14.3.5 b, column XE).
@@ -2441,13 +2458,27 @@ Theorem G (§3.3 `:844-889`) is about delegated principals. The first text of th
 
      *Source.* The weft facts below are from weft-ha-postgresql main and PR 16 head `a38a4a3`. The openweft session read them and relayed them; this round did not open that code.
      - **The list.** The operator writes only `ANY 1 ("a", "b", …)`, with names quoted (`internal/postgres/postgres.go:382`). It never writes `FIRST`, and it rejects `*`.
-     - **The sync key.** The list is pinned to the members of a durable **sync key** K, which is always a superset of the list. To grow, K changes first and then PostgreSQL. To shrink, PostgreSQL changes first and then K, and PR 16 waits until `pg_stat_replication` shows the removed standby as async.
-     - **Promotion** (`internal/reconcile/reconcile.go:426-481`) requires an answer from **every** member of K, and promotes the member with the highest flush LSN. If one member does not answer, nobody is promoted.
+     - **The sync key.** The list is pinned to the members of a durable **sync key** K, which is always a superset of the list. To grow, K changes first and then PostgreSQL. To shrink by a member M, three reconcile ticks are needed (`internal/reconcile/reconcile.go:259-318`, read by openweft and relayed; round 6, B-N1):
+       - **tick A** applies the new list to PostgreSQL; K keeps its old members, M included;
+       - **tick B** checks that the new list is in force (`current_setting`) and that every removed standby is `async` in `pg_stat_replication`, then records L = `pg_current_wal_lsn()` in K's pending entry;
+       - **tick C** removes M from K **only when a member that stays in K has announced a flush LSN ≥ L**.
+
+       Tick C is what makes the shrink safe. After tick B no commit is acknowledged through M. Every commit M acknowledged before that has a commit record below L, because L was read after M became async. Once a remaining member has flushed up to L, it holds all of them, so M can leave K without losing any. Round 5's text stopped at tick B. That alone would lose a commit acknowledged by M alone (review B, round 5, N1). PostgreSQL 17 §27.2.4 (opened) defines `sync_state` `async` as « This standby server is asynchronous ». §9.28.3 (opened) says `pg_current_wal_lsn` « Returns the current write-ahead log write location ».
+     - **Promotion** (`internal/reconcile/reconcile.go:426-481`) requires an answer from **every** member of K, and promotes the most advanced member. If one member does not answer, nobody is promoted.
+     - **Timeline (round 6, B-N2; weft PR 5/5, pending).** openweft confirmed that main compares bare LSNs and so has this hole too. The fix joins weft PR 5/5, so it is pending, like SO1b 4. A bare LSN is not enough: a former primary that has not been rewound can hold WAL from an older timeline at a numerically higher LSN. PostgreSQL 17 §27.2.6 (opened) gives `pg_stat_wal_receiver.received_tli`, « Timeline number of last write-ahead log location received and flushed to disk », beside `flushed_lsn`. The rule:
+       - each member announces **(timeline, LSN)**;
+       - a member is admitted into K only while the primary's `pg_stat_replication` shows it `streaming` from that primary (`state` « streaming changes after its connected standby server has caught up with the primary », §27.2.4);
+       - a member whose timeline is not K's timeline is refused, both for admission and at promotion;
+       - the most advanced member is the maximum of (timeline, LSN), compared in that order.
+
+       Until PR 5/5 is merged, the deployment does not meet this rule.
 
      *Why this, and not « k = |Σ| ».* PostgreSQL 17 §19.6.2 (opened):
      - `num_sync` is « the number of synchronous standbys that transactions need to wait for replies from »;
      - « The special entry `*` matches any standby name »;
      - « There is no mechanism to enforce uniqueness of standby names ».
+
+     The third quote has a consequence (round 6, A-D5). Under `ANY 1`, any client that connects for replication with a listed `application_name` can acknowledge a commit. That includes a host that is not a member of K, so a commit could be acknowledged by a node that promotion never asks. **Assumption A9:** only the members of K can connect as replication clients, through PostgreSQL's client authentication (`pg_hba.conf` replication entries and the replication role's credentials), and each member uses its own name. RPO 0 rests on A9 as well. svd does not check it; the recipe's tests do.
 
      Under `ANY 1` over a list ⊆ K, every commit acknowledged at `on` or `remote_apply` is flushed on at least one member of K (§19.5.1, quoted below). So the most advanced member of K, chosen after **all** of K have answered, holds every such commit. Round 4's « the promoted standby B ∈ Σ » is replaced by this. B is not chosen in advance; it is the maximum.
 
@@ -2476,7 +2507,7 @@ Theorem G (§3.3 `:844-889`) is about delegated principals. The first text of th
   4. **The order: fence A, then fresh LSNs, then choose (round 5).** (1) and (2) are steps in this order, and the recipe's test asserts the order:
      1. **A alone is fenced first.** Promotion waits until T_fail has elapsed for A (1). No member of K is fenced before that point. A member of K fenced while A may still run can hide a commit that A acknowledged through it.
      2. **Then a fresh flush LSN from every member of K.** Each member's flush LSN must be read **after** step 1 ends. A value published earlier, for example a DCS record from an earlier reconcile tick, does not count.
-     3. **Then choose.** Promote the most advanced member under (2). Refuse if any member is not yet fresh, or reports a flush LSN ahead of the one chosen.
+     3. **Then choose.** Pick the most advanced member under (2), by (timeline, LSN). Refuse if any member is not yet fresh, or is not on K's timeline. Then, just before `promote`, **re-read** every member's (timeline, LSN). If any position has changed since step 2, WAL is still flowing from somewhere, so A, or another writer, is not fenced. Refuse and restart from step 1 (round 6, A-D4, B-N5). Round 5's « ahead of the one chosen » could never fire, because the chosen member is the maximum; the re-read is what that clause meant.
 
      *Why.* Here is the failure this order prevents, found by openweft in weft-ha-postgresql main and confirmed by an opus review. It was relayed, not read here. When the leader key is missing, the promotion check uses LSNs that members published to the DCS, which can be up to one 5 s tick old. It fences a sync standby before the old primary, and it does not re-read the LSNs after fencing. The loss goes like this:
      - A loses etcd but keeps running.
@@ -2490,7 +2521,16 @@ Theorem G (§3.3 `:844-889`) is about delegated principals. The first text of th
 
   **What each property rests on.**
   - « Never two primaries » rests on (1), fencing within T_fail, under A6 and A8.
-  - RPO 0 for commits inside the contract rests on (2) **taken in the order of (4)**. The LSNs are read after A is fenced, so no commit acknowledged by A is newer than the LSN read.
+  - RPO 0 for commits inside the contract rests on (2) **taken in the order of (4)**. The LSNs are read after A is fenced, so no commit acknowledged by A is newer than the LSN read. It also rests on the tick-C shrink and the (timeline, LSN) rule of (2), and on A7 and A9. The timeline rule is pending in weft PR 5/5.
+
+**Full-cluster bootstrap (round 6, A-D2).** After a planned reboot of every site, every member holds f(boot, pg) and none runs. SO1b 4 needs a fresh position from every member, and a stopped PostgreSQL announces nothing. The order:
+1. **Quorum first.** Operators act only once consensus has quorum and every member's operator holds its epoch. Without quorum nobody may be primary anyway.
+2. **Every member comes up as a standby.** Each operator calls `unfence` on its own node. Rule 5 accepts it with f(boot, pg) alone. Its `pre` writes `standby.signal`, so PostgreSQL starts in recovery and read only, with no `primary_conninfo`. No member can acknowledge a commit, because there is no primary.
+3. **Fresh positions.** Each member replays the WAL in its own `pg_wal`, then announces (timeline, `pg_last_wal_replay_lsn()`), once that value has stopped advancing (§9.28.4, Table 9.96: « If recovery is still in progress this will increase monotonically »). `pg_last_wal_receive_lsn()` is `NULL` here, because nothing streams. The positions are fresh by construction: no primary exists, so none can move after it is read.
+4. **Choose and promote.** Apply SO1b 4 step 3: the most advanced member of K by (timeline, LSN), all members answered, the re-read unchanged. Then `promote` on it. Step 1 of SO1b 4 is already met, because every member is in recovery.
+5. **The others follow.** The other members are re-pointed at the new primary with `demote{conninfo}`, a `restart`, which is now allowed because they are no longer fenced. A member on another timeline gets `fence`, then `rewind{source}` or `reclone`, then `unfence`.
+
+If a member does not come up, step 3 never completes for all of K, and nobody is promoted. That is SR's rule, and it costs availability, not data. Closing that case, for example by shrinking K by consensus while a member is lost, is weft's and is not read here.
 
 **Choice and why.** Blocking every promotion until A is confirmed would make a dead host unrecoverable without a human, which is the availability the deployment exists for. So confirmation is required whenever A is reachable (SO1a). When A is not reachable:
 - a fencing bound on A's own side, which svd enforces through the caller's lease (SO1b 1),
