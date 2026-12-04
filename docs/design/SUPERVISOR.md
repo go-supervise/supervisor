@@ -2,7 +2,7 @@
 
 Status: **DRAFT 18, 2026-12-04 (draft 18 adds §14, requirements only; the rest is draft 17 of 2026-11-24). `Compile` of draft 8 is implemented in go-supervise/supervisor; the pure FSM (PR #5, `fsm/`) is under review. Draft 17 changes only §3.8 Gate 1 (below). Draft 16 changes no cell of the event table, the guard grid or settle; it fixes the evaluation order of propagation and the readings of §2.3, §2.4 and §3.8 that PR #5 found ambiguous. §7 is unchanged.**
 
-**Changelog, draft 18** (requirements from go-authn/bridge `docs/design/ha.md` §5.6; edit confined to the new §14, this line and a pointer in §12): eight requirements of a PostgreSQL + consensus-operator deployment (H1–H8): handover of the core by re-exec, a persistent fence holder, lifecycle control by another service, oneshots that must not be re-run, probes that report without restarting, staged stop signals to the main process, isolation from instance escalation, and packaging. §14.9 lists, per requirement, the existing decision it conflicts with. **User decision 2026-12-04 on H3: declared actions** (§14.3): named per-service actions of three kinds, each defined by existing transitions, called through a separate per-action `call` right, so E1 is not widened; option A (a full grant of the database to the operator) is rejected for least privilege. This adds the variable `act`, the input column Act(k) (33 cells), a 24-cell action-event table, invariant A1, the restated I6 and the Compile refusal `ErrCallEscalates` [Compile+18]; no existing cell, guard or settle rule changes. The other requirements remain proposals.
+**Changelog, draft 18** (requirements from go-authn/bridge `docs/design/ha.md` §5.6; edit confined to the new §14, this line and a pointer in §12): eight requirements of a PostgreSQL + consensus-operator deployment (H1–H8): handover of the core by re-exec, a persistent fence holder, lifecycle control by another service, oneshots that must not be re-run, probes that report without restarting, staged stop signals to the main process, isolation from instance escalation, and packaging. §14.9 lists, per requirement, the existing decision it conflicts with. **User decision 2026-12-04 on H3: declared actions** (§14.3), **conditional on H2**: named per-service actions of five kinds (`restart`, `exec`, `fence`, `unfence`, `maint`), called by **services of O** holding a per-action `may_call` right over a core-held action channel (ticket model), so E1 is not widened; option A (a full grant of the database to the operator) is rejected for least privilege. Round 2 (reviews of f6f85e6): this **does** change existing text: it adds act/cur/agen/rec, fences, dirty marks, the Act(k) column (55 cells), a 54-cell action-event table, invariants A1 and A2, a durable action state, the restated I6, HV1 and **Theorem G** (§14.3.7), and the Compile refusals `ErrCallEscalates`, `ErrCallerGranted`, `ErrCallTargetGranted`, `ErrMaintenanceService` [Compile+18]; no existing cell of §3.4, §3.5 or settle changes. The other requirements remain proposals.
 
 **Changelog, draft 17** (review of PR #5 at bc1e16a; edit confined to §3.8 Gate 1): the product search of pairs does not close on any plan with N ≥ 2 (measured: 60 321 to 92 243 one-copy states and the pair cap of 300 000 reached, `exhaustive=false` on every plan), so it is a smoke test by draft 16's own rule. Gate 1 becomes **Theorem U**, an unwinding check (the unwinding theorem of Goguen–Meseguer and Rushby's 1992 formulation; neither text was reopened for this draft, and the proof below stands on its own) that costs one pass over the **one-copy** graph instead of its square, implies Theorem G item 1, and closes per service (N = 1: 25 932 states × 30 inputs = 777 960 cases, 0.26 s, measured); N ≥ 2 is covered by **Theorem C**, frame lemmas checked exhaustively on bounded neighbourhoods, which compose under `Compile`'s structure. The three red witnesses stay red under U on a partial graph (a red of U is local and needs no closure); the abstraction must add the stale-generation inputs it currently drops.
 
@@ -1758,7 +1758,7 @@ The exec-helper resolves every region on the target host.
 - home `go-supervise/supervisor`;
 - binary name `svd`;
 - D-M2: intervals plus a `prefer` point, with site prefers taking precedence inside the met interval (§1.4);
-- **H3 (2026-12-04, draft 18): declared actions** (§14.3). A service declares named actions (`restart`, `exec` or `oneshot` kind, each a transition or short sequence of existing transitions); a principal gets a separate per-action `call` right; E1 (`runs_as ⟺ grant`) is **not** widened. Rejected: option A, a full grant of the database service to the operator, for least privilege.
+- **H3 (2026-12-04, draft 18, round 2): declared actions** (§14.3), **conditional on H2**. A service declares named actions (`restart`, `exec`, `fence`, `unfence`, `maint`); a **service of O** (not a principal) gets a separate per-action `may_call` right and calls through a core-held action channel in the ticket model; E1 (`runs_as ⟺ grant`) is **not** widened, and Theorem G is restated with the new state (§14.3.7). Rejected: option A, a full grant of the database service to the operator, for least privilege.
 - D2: option A, delegated services pay their own crashes and grants are closed (§13). Draft 8 applies the user's REVIEW-4 rulings: closure under the reverse of every edge kind (E2), and run_as = delegated principal ⇔ granted (E1). Draft 9 applies REVIEW-5 within those decisions: "runs as" is resolved-id equality (F2), and the grant boundary truncates goal propagation for every holder (F3).
 
 **Left for the user:**
@@ -1769,7 +1769,7 @@ Nothing. The three items left open in draft 6 were decided on 2026-11-23:
 2. **The binary name:** `svd`.
 3. **D2:** option A (§13).
 
-**Draft 18 (§14), open, for the user:** handover by re-exec (H1, option a) and the rewording of « children never outlive svd »; a persistent fence holder that Quiescing does not clear (H2); `rerun = forbidden` or not (H4); liveness `action = report` or not (H5); `stop.stages` and `stop.target` (H6); and the pending `instance.charge = false` below, for which H7 is a concrete case.
+**Draft 18 (§14), open, for the user:** handover by re-exec (H1, option a) and the rewording of « children never outlive svd »; a persistent fence holder that Quiescing does not clear (H2, **which H3 now requires**); whether a `fence` call is accepted during Quiescing (today refused by the H3 rule; fences already set survive); a bound on Handover and Quiescing shorter than a voter's lease; `rerun = forbidden` or not (H4); liveness `action = report` or not (H5); `stop.stages` and `stop.target` (H6); and the pending `instance.charge = false` below, for which H7 is a concrete case.
 
 **Open technical items, all marked *(unverified)* above:**
 
@@ -2088,7 +2088,7 @@ The two REVIEW-3 counter-examples are named regression tests (§10), with option
 
 ## 14. Requirements from stateful HA services (PostgreSQL + consensus operator) — DRAFT 18, OPEN
 
-**Status.** This section states requirements; it changes **no existing** cell of §3.4, §3.5 or settle. Each requirement says what it would change and which existing decision it conflicts with. **H3 is decided** (user, 2026-12-04: declared actions, §14.3), and it **adds** a variable, an input column and an action-event table (§14.3.5). The other requirements are proposals; §12 lists the decisions they ask for.
+**Status.** Each requirement says what it would change and which existing decision it conflicts with. **H3 is decided** (user, 2026-12-04: declared actions, §14.3), **conditionally on H2**, which it uses as its fence. It is not « nothing existing changes »: it adds variables, an input column and an action-event table (§14.3.5), restates I6, adds three Compile refusals, three §1.6 alphabets and an fd to callers' epochs, and **restates Theorem G** (obs_O, low inputs, row H14, proof steps (a) and (b); §14.3.7); it changes no existing cell of §3.4, §3.5 or settle, and H2's own changes (§14.2) come with H2. The other requirements are proposals; §12 lists the decisions they ask for.
 
 **Source.** go-authn/bridge `docs/design/ha.md` at `8255d9837cfde4385c837dc38e0b211959491e68`, §5.3–§5.6 (`:275-562`), which evaluates svd as the supervisor of a three-site PostgreSQL cluster whose failover is decided by a Raft voter embedded in an **operator** process beside PostgreSQL (§5.4 `:353-385`). Its verdict is « open »: production Debian uses two systemd units until the items below exist (§5.6 `:549-562`). PostgreSQL behaviour is cited from the PostgreSQL documentation pages opened on 2026-12-04: *Shutting Down the Server* (« server-shutdown »), *pg_rewind*, and *Log-Shipping Standby Servers* (« warm-standby »). Patroni's replication-modes page was opened; it does not say whether Patroni is PostgreSQL's parent, so nothing below rests on Patroni. **Not opened:** go-proc/supervisor, go-proc/respawn, go-zpkg/zpkx; a comparison with them is left to the review of this draft.
 
@@ -2112,7 +2112,7 @@ The two REVIEW-3 counter-examples are named regression tests (§10), with option
 - **(b) Re-adoption after a crash.** A new core finds orphaned trees through their cgroups and `pidfd_open`s their members. It is **not** their parent: it cannot `waitid` them, cannot read an exit status (the reaper above it reaps them), and the pipes died with the old core. O1's drain and E8 (status pipe) cannot be stated; the FSM would need a state « Adopted » with no `exit` and its own invariants, and logs need an outside fd store (systemd's `FDSTORE=1`, mode B only). This is a second execution model, not an extension of the first.
 - **(c) A per-service « survives the supervisor » flag** (bridge's alternative). Rejected: it is a flag bolted on the FSM, and a flagged tree after an svd crash is exactly (b) with the model state lost.
 
-**Proposed model change (for (a)).** Add a value to the instance `mode` beside Running and Quiescing: **Handover**. Entered by an owner-only API call `svd upgrade` (it reads the new executable by the path pinned under §7.2, opened at the call, not at the core's start). In Handover: no event is dequeued; timers keep their absolute deadlines, so a deadline that passes during the exec fires on resume (Theorem B's bounds count wall time, unchanged). Stated invariants: **HV1** the serialised state is exactly the state of §3.2 plus holders, R sets and transactions, versioned, and the new core refuses a state whose version it does not know (it then exits with the old binary still installed, and the trees go down as today); **HV2** every populated tree before is populated after, in the same state (I2, I6); **HV3** no event is lost: sources are level-triggered (O1 peeks with WNOWAIT), so an exit during the exec is observed by the new core. A crash of svd stays fatal to its trees.
+**Proposed model change (for (a)).** Add a value to the instance `mode` beside Running and Quiescing: **Handover**. Entered by an owner-only API call `svd upgrade` (it reads the new executable by the versioned install path pinned under §7.1.1, opened at the call, not at the core's start). In Handover: no event is dequeued; timers keep their absolute deadlines, so a deadline that passes during the exec fires on resume (Theorem B's bounds count wall time, unchanged). Stated invariants: **HV1** the serialised state is exactly the state of §3.2 plus holders, R sets, transactions and, if H3 applies, the action state of §14.3.6 (act, cur, agen, fences, dirty marks, fwait, outcome table, and the core's ends of the action channels), versioned, and the new core refuses a state whose version it does not know (it then exits with the old binary still installed, and the trees go down as today); **HV2** every populated tree before is populated after, in the same state (I2, I6); **HV3** no event is lost: sources are level-triggered (O1 peeks with WNOWAIT), so an exit during the exec is observed by the new core. A crash of svd stays fatal to its trees.
 
 **Conflict.** With §5.1 `:1287-1291` and REVIEW-1 M10, but only in wording: under (a) no child outlives svd's **pid**; it outlives one image of it. The rule would read « children never outlive the svd process ». (b) and (c) conflict with the rule itself.
 
@@ -2138,94 +2138,161 @@ The two REVIEW-3 counter-examples are named regression tests (§10), with option
 
 **Rejected: option A**, widening E1 so that the operator holds a full grant over the database service (restart, stop, start, and through E1 its identity). Reason: **least privilege**. The operator needs three named operations; a grant gives it every verb on the service, and E1 would make the database run under the voter's account.
 
-#### 14.3.1 Declaring actions
+**Round 2 (review of PR #10 at f6f85e6, reviewers A and B).** The first text of this decision (draft 18 at f6f85e6) gave call rights to an API **principal**. That does not compile: the operator process authenticates by its uid (§8.1), so E1's ⇒ direction puts the `operator` service in grant(operator), and closure under `postgresql want operator` pulls `postgresql` in, which is option A again (B-D1, A-D4). It also had no path from the listener to the core (A-D3). The decision is kept (actions declared by the target, a separate per-action right, E1 not widened); its **subject** changes: the caller is a **service of O**, not a principal.
 
-A service declares **named actions** in its spec (definition authority, table D of §1.7; a new action name is a widening, `ErrWideningField`). Each action has one of three **kinds**, and each kind is defined as an existing transition, or a short sequence of them, of the service's FSM. svd contains no code specific to any action or to PostgreSQL.
+**Dependencies.** H3 as written here **requires H2** (the persistent fence, §14.2): the `fence`, `unfence` and `maint` kinds below are H2's fence holder. H2 is not decided, so **H3 is decided conditionally on H2**. H3 does not require H6: every stop below uses X's stop configuration, which is (`stop.signal`, `stop.timeout`) today and `stop.stages` if H6 is adopted. Without H6 a PostgreSQL recipe sets `stop.signal = SIGINT` (fast shutdown); today's `term` sends it to the whole tree, so backends receive SIGINT too, which cancels their current query *(from memory, not reopened)*; the postmaster's fast shutdown follows.
 
-| kind | definition | precondition on the target X | effect on X |
-|---|---|---|---|
-| `restart` | optional `pre` exec, then X's Rs cell (Starting/Ready × Rs = stopwait(restart)); the stop runs the H6 stages | X ∈ {Starting, Ready} at the call **and** when `pre` exits 0 | exactly one Rs |
-| `exec` | one exec, X untouched | X = Ready for the whole run | none |
-| `oneshot` | a transient fence on X (H2), then a request holder on a declared oneshot service O; the fence is released when O settles | X ∈ {Inactive, Done, Failed} (tree empty, no spawn pending) | held down while O runs |
+#### 14.3.1 Declaring actions (on the target)
+
+A service X declares **named actions** (definition authority, table D of §1.7; a new action name is a widening, `ErrWideningField`). Each action has one of five **kinds**, each defined by existing transitions of X's FSM plus the H2 fence; svd contains no code specific to any action or to PostgreSQL.
+
+| kind | what it does | precondition on X (besides 14.3.3) |
+|---|---|---|
+| `restart` | optional `pre` action process; when it exits 0 and its tree is empty, X's Rs cell (Starting/Ready × Rs = stopwait(restart)); outcome at the end of that stop | X ∈ {Starting, Ready}, at the call and again when `pre`'s tree is empty |
+| `exec` | one action process; X untouched by svd | X = Ready for the whole run |
+| `fence` | adds the caller's persistent fence f(caller, X) (H2): goal(X) = down; outcome when X's tree is empty | none: accepted in every state |
+| `unfence` | removes f(caller, X) | the caller holds f(caller, X), and X is not dirty |
+| `maint` | runs a declared maintenance oneshot O **under the caller's own fence**; marks X **dirty** before O starts, clears it only when O reaches Done | the caller holds f(caller, X); X's tree is empty |
+
+**Parameters.** An action may declare at most 8 `param`s, each with a **typed domain** of §1.6 (`:260-271`): integer intervals, enumerations, and string domains with a restricted alphabet; a free-form string is `ErrUntypedParam`. Three alphabets are added for this use: `host` (a DNS name `[A-Za-z0-9.-]{1,253}` or an IP literal), `ident` (`[a-z_][a-z0-9_]{0,62}`) and `port` (1–65535). A value is checked against its domain by the core before any effect (`ErrParamDomain{param}`, a refusal). A value is substituted into an argv element of the action's exec, either alone or into a **fixed template** declared in the recipe (`"host={h} port={p} user={u} dbname=postgres"`); since none of the three alphabets contains a space, `=`, a quote or a backslash, a value cannot add a key to a libpq conninfo string. `ErrParamInShell` (§1.6) applies unchanged. Secrets are never parameters: a password comes from a file X's account owns (a libpq passfile), or from §6 credentials.
+
+**Action processes** (`pre`, `exec`) run with X's resolved identity and confinement, through the exec-helper (§7.1), in an **action tree** of their own: on Linux the cgroup `X.action`, beside X's epoch cgroups, with `pids.max` = `action.pids` (class T). The action tree has an **action generation** `agen`, like an epoch's generation (§3.1); every action event carries it, and an event whose agen is not current is **dropped as stale and counted** before any cell is read (the rule O1–O2 apply to epochs).
+
+**Maintenance services.** For `maint`, O is a service with **[Compile+18]**: kind `oneshot`, `restart.on = never`, `enabled = false`, no edge into or out of O, no holder but the action's (no `boot`, no other `maint` of another target), `run_as(O) = run_as(X)`, O in no grant and not terminal; otherwise `ErrMaintenanceService{O, reason}`. O therefore runs only when an action holds it, and each call runs it once.
+
+**Dirty mark.** dirty(X) is a persistent mark set by a `maint` call before O is spawned, and cleared only when that O reaches Done. While dirty(X): goal(X) = down (it acts as a fence held by svd), `unfence` is refused with `ErrDirty`, and only another `maint` (for instance a re-clone) or the owner's `svd clear-dirty X` clears it.
 
 For PostgreSQL (paths illustrative):
 
 ```hcl
 service "postgresql" {
-  action "demote"  { kind = "restart" pre = ["/usr/lib/weft-ha/write-standby-signal"] timeout = "10s" }
-  action "promote" { kind = "exec"    exec = ["/usr/lib/postgresql/17/bin/pg_ctl", "promote", "-D", "/var/lib/postgresql/17/main"] timeout = "60s" }
-  action "rewind"  { kind = "oneshot" service = "pg-rewind" }
+  action "fence"   { kind = "fence" }
+  action "unfence" { kind = "unfence" }
+  action "demote"  { kind = "restart" pre = ["/usr/lib/weft-ha/write-standby-signal", "{conninfo}"] timeout = "10s"
+                     param "conninfo" { template = "host={h} port={p} user={u}" h = host  p = port  u = ident } }
+  action "promote" { kind = "exec" exec = ["/usr/lib/postgresql/17/bin/pg_ctl", "promote", "-D", "/var/lib/postgresql/17/main"] timeout = "60s" }
+  action "rewind"  { kind = "maint" service = "pg-rewind"  timeout = "30m"
+                     param "source" { template = "host={h} port={p} user={u} dbname=postgres" h = host  p = port  u = ident } }
+  action "reclone" { kind = "maint" service = "pg-reclone" timeout = "6h" param "source" { … } }
+}
+service "pg-rewind" {
+  kind = "oneshot"  restart.on = "never"  enabled = false  run_as = "postgres"
+  exec = ["/usr/lib/postgresql/17/bin/pg_rewind", "-D", "/var/lib/postgresql/17/main", "-R", "--source-server={source}"]
 }
 ```
 
-- An **action process** (`pre` of `restart`, `exec` of `exec`) runs with X's resolved identity and confinement, through the exec-helper (§7.1) like any spawn, in its own tree: on Linux a sibling cgroup `X.action` counted against X's `pids` budget. It is bounded by the action's `timeout` (K-interval, class T), then `term`/`kill` with X's stop stages, and a tree that does not empty goes to X's Leaked handling. **This restates I6** (`:1079-1110`): at most one populated **service** tree and one populated **action** tree per service.
-- The `oneshot` kind's O is an ordinary service (kind oneshot, `restart.on = never`), with its own FSM, timeouts and intensity; the action adds no cell to O.
+#### 14.3.2 Who may call: a per-action right held by a service of O
 
-#### 14.3.2 Calling actions: a per-action grant
-
-A principal p is given **call** rights per action, separately from grants:
+A **caller** is a service C, not a principal. C declares the actions it may call:
 
 ```hcl
-principal "operator" {
-  call = ["postgresql.demote", "postgresql.promote", "postgresql.rewind"]
+service "operator" {
+  may_call = ["postgresql.fence", "postgresql.unfence", "postgresql.demote",
+              "postgresql.promote", "postgresql.rewind", "postgresql.reclone"]
+  call.rate = 30   # calls per instance intensity window, class T
 }
 ```
 
-- `call` is a set of `service.action` names, met by intersection (an allow-set, §1.3); an unknown name is `ErrUnknownAction` at Compile.
-- A call right gives **only** that action: no `start`, `stop`, `restart`, log or status read beyond the action's own result. It does **not** put X in grant(p), so `runs_as(X, p)` stays false, E1 and grant closure are untouched, and X keeps running as `postgres`.
-- **Payment.** A call is charged to the caller's budget R_p like any delegated operation (§3.3), and refused with `ErrPrincipalBudget` when it would overflow.
-- **Escalation [Compile+18].** A `restart`-kind call lets p restart X as often as its budget allows, which is exactly REVIEW-4 E2's stall of X's require-dependents (`:907`). Compile therefore refuses `ErrCallEscalates{p, X.a, T, path}` when a `restart`-kind or `oneshot`-kind action of X is callable by a non-owner principal and X is reached by a require path from a terminal service T, as `ErrExposedEscalates` does for grants. `exec`-kind actions change no state of X and are exempt.
-- API: `POST /v1/services/X/actions/a` (CLI `svd call X a`), synchronous: the reply is the action's outcome. The endpoint is served on the caller's per-principal listener (§8.1), so it is authenticated like every other verb.
+- `may_call` is an allow-set (§1.3, met by intersection); an unknown `X.a` is `ErrUnknownAction`. It gives C **only** those actions on X: no `start`, `stop`, `restart` or log read of X; a `status` read of X is included (14.3.4).
+- **No principal is involved**, so §1.6's classes and E1 are untouched: the operator's account is not an API principal (it is in neither `api.admin` nor `api.read`), it has no listener and no lane, and `runs_as` relates services to principals only. **[Compile+18]** C, X and every maintenance O must be in O (the owner's services): a `may_call` on a granted service is `ErrCallerGranted{C, p}`, a target or O in a grant is `ErrCallTargetGranted{X, p}`. Delegating actions to a principal is not part of this decision.
+- **Escalation [Compile+18], over every edge kind.** REVIEW-4 E2's stall runs through `want` (T requires D, D wants A, `:909`, `:1541`), and a fence is a stop of X, which a terminal T requiring X would follow into Failed(dep) and escalation. So `ErrCallEscalates{C, X.a, T, path}` is refused when X, or the O of a `maint` action, is reachable from a terminal service T by a path of **any** edge kinds (require, want, order), of length ≥ 0. It applies to **every** kind: the draft-18 exemption of `exec` is withdrawn, because an action process runs with X's uid and can crash X (A-D5, B-D5), the route E1 closes for principals (`:285`). What remains is stated as **assumption A5**: an action's command, chosen by the owner, does not crash X or make it unstartable; it is the owner's software, like A4, and is tested by the site.
+- **Rate.** C's calls are bounded by `call.rate` per instance window; a call beyond it is refused (`ErrCallRate`), counted, and changes nothing. An action-caused Rs has cause = restart and is uncharged (§3.3 `:691`: only a service's own failure charges); a start failure of X after it is charged as any failure of X, to payer(X) = owner. With X non-terminal and unreachable from a terminal (above), that route ends at Failed(intensity) of X or at R_inst, the latter being H7's pending user decision.
 
-#### 14.3.3 Interaction rules
+#### 14.3.3 Transport: the action channel, in the ticket model
 
-Checked by the API in this order, before the event table is read; each refusal leaves the world unchanged:
+- **Channel.** Every epoch of a service with a non-empty `may_call` inherits one more fd, `SVD_ACTION_FD`: one end of a `SOCK_SEQPACKET` socketpair whose other end the **core** holds, as it holds O's notify sockets (§4.1). Caller and targets are in O (14.3.2), so the core reads only O's own channels; **no lane, listener or principal carries a call**, and §3.1's « the core never reads lane output » (`:535`, `:793`) and H11 are untouched (A-D3). The caller's identity is the channel: (C, C's epoch), never a field of a record. A new epoch of C gets a new channel; records on a retired epoch's channel are dropped as stale.
+- **Records.** Fixed maximum size 4 KiB, versioned, range-checked like M_p's records (`:750-753`): `call{call_id u64, target, action, params}`, `query{call_id}`, `status{target}`. The core reads them through C's bounded intake queue (§3.1 step 1, O5), at most `call.rate` calls per window.
+- **Ticket semantics (`:794`).** The core answers a `call` **at once**, in the same step: `accepted{call_id, deadline}` or `refused{call_id, error}`. It then holds no connection or buffer for it; the **outcome** is written later as `outcome{call_id, …}` and stays readable by `query{call_id}` from the outcome table (14.3.6). The deadline is the action's bound (14.3.5). Writes to the channel are non-blocking; a reply that does not fit is dropped and counted, and the caller recovers it with `query`. A `call` whose call_id is already in the table is answered with the stored answer and has no other effect, so a caller may retry after a lost reply.
+- **Owner path.** An owner-class principal may call any action through the core's listener (`svd call X a k=v`), answered with an ordinary ticket (`:794`); it passes the same checks except `may_call`.
 
-1. mode ≠ Running (Quiescing, Handover) → `ErrQuiescing` / `ErrHandover`;
-2. X has a fence set by anyone other than this action (H2) → `ErrFenced`;
-3. `act(X) ≠ none` (another action of X is in progress, by any caller) → `ErrActionBusy`. **One action at a time per service; a second call is refused, never queued.**
-4. p lacks `call` on X.a → `ErrForbidden`.
+#### 14.3.4 Checks, in order
 
-Then the Act column below decides. During Quiescing an action already in progress is **aborted**: its action tree is stopped with X's stages, its transient fence released, and the caller gets `ErrActionAborted`.
+Each refusal leaves the world unchanged, and the caller learns nothing beyond the error it gets (A-D9, B-D7):
 
-#### 14.3.4 Audit
+1. **right:** `X.a ∉ may_call(C)` → `refused(ErrForbidden)`, with no other information. Refusals by this rule beyond `call.refusals` per second (class T) are counted, not journalled;
+2. **rate:** `ErrCallRate`;
+3. **parameters:** `ErrParamDomain{param}`;
+4. **mode:** Quiescing → `ErrQuiescing`; Handover → `ErrHandover`. The user's rule « actions are refused while quiescing » applies to `fence` too: Quiescing stops every service anyway, and fences already set survive it (H2);
+5. **kind-specific:**
+   - `restart`, `exec`, `maint`, `unfence`: act(X) ≠ none → `ErrActionBusy`. **One action at a time per service; a second call is refused, never queued.** `fence` is the one exception: it is accepted while a `restart` or `exec` action is in progress and **preempts** it (the action tree is stopped, outcome `unknown(preempted)`), because a voter that has lost its lease must be able to stop its node at once; a `fence` during `maint` adds a fence and does not stop O;
+   - `restart`, `exec`: any fence on X, or dirty(X) → `ErrFenced`;
+   - `maint`: f(C, X) absent → `ErrNotFenced`;
+   - `unfence`: f(C, X) absent → `ErrNotFenced`; dirty(X) → `ErrDirty`;
+6. **state:** the Act column (14.3.5 a).
 
-Every call is a named journal event with its caller, written before the call is answered: `action.call{service, action, caller, call_id}`, then exactly one of `action.done{call_id, outcome}` or `action.refused{call_id, error}`. Refusals by rules 1–4 are journalled too. The journal record is bounded like every log record (§9), and `caller` is the authenticated principal, never a field of the request.
+`status{X}` (allowed iff C may call at least one action of X) returns a fixed-size record: X's state, `exit`, `reason`, act(X), the set of fence holders, dirty(X). It changes nothing.
 
-#### 14.3.5 Totality: the new cells
+**Journal.** « Journal » in this section is the **audit log** of §2.4 and §8.3 (`/v1/changes`, the bounded `audit.ring`, drops counted). Its records here: `action.call{X, a, caller C, epoch, call_id}`, `action.refused{call_id, error, state of X}` (including the refusals of the Act column), `action.outcome{call_id, outcome, stage}`. The journal is best-effort, as the audit log is; **no invariant is stated over it** (A-D10). The authoritative record is the in-memory call slot (14.3.5) and the persisted outcome table (14.3.6).
 
-The service state gains one variable, **act** ∈ {none, pre(a), run(a), one(a)}, initially none, reset to none only by the cells below. The event table of §3.4 gains one input column, **Act(k)** (a call of an action of kind k that passed 14.3.3), and the action's own events form a second table over act. Both are data in the `Cell` format of §3.8, so Gates 1–3 cover them.
+#### 14.3.5 Totality: variables and cells
 
-**(a) Act(k) × state: 11 × 3 = 33 cells.** « refuse(E) » is an API answer with the world unchanged, like Leaked × Ry (`ErrLeaked`), not a ⊘ cell, because a call is an external input that may arrive in any state.
+**Variables of X**, beside §3.2's: `act` ∈ {none, pre, stopx, run, maint, aleaked}; `cur` = the in-progress call (call_id, caller, action, params, `rec`), present iff act ∉ {none, aleaked}; `rec` = the first of {ok, fail(status), timeout, aborted, preempted, quiescing} recorded for the action; `agen` = the action generation; f(·, X) = the fence holders; dirty(X); `fwait` = the callers awaiting a `fence` outcome. **Outcomes** are one of: `done{stage}`, `failed{status}` (the process ran and exited non-zero: its effect is whatever the command's own contract says), `refused{error}` (**nothing ran**: the only outcome that guarantees no effect), and `unknown{reason}` (an action process was started and did not exit by itself with 0: its effect **is not known**, B-D6). A caller must treat `unknown` as « may have taken effect »; for `promote`, it must read the role from PostgreSQL before it promotes any other node.
 
-| state | Act(restart) | Act(exec) | Act(oneshot) |
-|---|---|---|---|
-| **Inactive** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | act := one(a); fence_a(X); hold(O) |
-| **Waiting** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | refuse(`ErrActionState`) |
-| **Starting** | act := pre(a); spawn_action(pre), or if no `pre`: Starting × Rs | refuse(`ErrActionState`) | refuse(`ErrActionState`) |
-| **Ready** | act := pre(a); spawn_action(pre), or if no `pre`: Ready × Rs | act := run(a); spawn_action(exec) | refuse(`ErrActionState`) |
-| **Done** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | act := one(a); fence_a(X); hold(O) |
-| **StopWait** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | refuse(`ErrActionState`) |
-| **Stopping** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | refuse(`ErrActionState`) |
-| **Killing** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | refuse(`ErrActionState`) |
-| **Backoff** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | refuse(`ErrActionState`) |
-| **Failed** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | act := one(a); fence_a(X); hold(O) |
-| **Leaked** | refuse(`ErrLeaked`) | refuse(`ErrLeaked`) | refuse(`ErrLeaked`) |
+**(a) Act(k) × state: 11 × 5 = 55 cells.** Applied only after 14.3.4 rules 1–5. « refuse(E) » is a `refused` answer with the world unchanged, like Leaked × Ry; ⊘ is not used, since a call may arrive in any state. `spawn_action(p)` increments agen, records the call, spawns p in the action tree and arms the action's `timeout`.
 
-Six cells accept, 27 refuse. Backoff refuses `oneshot` because a spawn is pending (BTO → Waiting); Waiting refuses it for the same reason. Failed × Act(oneshot): the fence makes goal(X) = down, so Failed's G_down → Inactive (§3.5) fires in the same round, and O starts while X's tree is empty, as the precondition requires.
+| state | Act(restart) | Act(exec) | Act(fence) | Act(unfence) | Act(maint) |
+|---|---|---|---|---|---|
+| **Inactive** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | fence; done | unfence; done | maint_start |
+| **Waiting** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | fence; fwait += C (G_down → Inactive) | unfence; done | refuse(`ErrActionState`) |
+| **Starting** | `pre` ? (act := pre; spawn_action(pre)) : (act := stopx; Starting × Rs) | refuse(`ErrActionState`) | fence; preempt; fwait += C | unfence; done | refuse(`ErrActionState`) |
+| **Ready** | `pre` ? (act := pre; spawn_action(pre)) : (act := stopx; Ready × Rs) | act := run; spawn_action(exec) | fence; preempt; fwait += C | unfence; done | refuse(`ErrActionState`) |
+| **Done** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | fence; done | unfence; done | maint_start |
+| **StopWait** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | fence; preempt; fwait += C | unfence; done | refuse(`ErrActionState`) |
+| **Stopping** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | fence; preempt; fwait += C | unfence; done | refuse(`ErrActionState`) |
+| **Killing** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | fence; preempt; fwait += C | unfence; done | refuse(`ErrActionState`) |
+| **Backoff** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | fence; fwait += C (G_down → Inactive) | unfence; done | refuse(`ErrActionState`) |
+| **Failed** | refuse(`ErrActionState`) | refuse(`ErrActionState`) | fence; fwait += C (G_down → Inactive) | unfence; done | maint_start |
+| **Leaked** | refuse(`ErrLeaked`) | refuse(`ErrLeaked`) | fence; done-unknown(leaked) | unfence; done | refuse(`ErrLeaked`) |
 
-**(b) Action events × act: 4 × 6 = 24 cells.** AX0, AX1 = the action process's main exits 0 / non-zero (observed like X0/X1, O1–O3 with the action tree's own generation); ATO = the action's `timeout`; Lv = X leaves the kind's precondition set (a level-triggered guard, read in phase 1 of §3.5); OD, OF = O reaches Done / Failed.
+28 cells accept, 27 refuse. Definitions: **fence** = add f(C, X), persisted (14.3.6) **before** the answer, so goal(X) = down from this step (H2's guard reading; in Starting, Ready, Waiting, Backoff and Failed the existing G_down cells of §3.5 then stop X or move it to Inactive). **preempt** = if act ∈ {pre, run}: stop_action, rec := preempted. **fwait += C**: C's `fence` outcome is written when X's tree is empty: column XE below. **unfence** = remove f(C, X), persisted; X's holders decide its goal again. **maint_start** = set dirty(X) and persist it, then act := maint, hold(O) and arm the action's `timeout`; O is Inactive by construction (no other holder), so hold(O) starts exactly one run (Failed's G_down → Inactive fires first in the Failed row). **done** writes the outcome. Waiting, Backoff and Failed refuse `maint` because their goal was up an instant ago and the next round moves them; the caller retries after its `fence` outcome.
 
-| act | AX0 | AX1 | ATO | Lv | OD | OF |
-|---|---|---|---|---|---|---|
-| **none** | ⊘ | ⊘ | ⊘ | ⊘ | ⊘ | ⊘ |
-| **pre(a)** | act := none; if X ∈ {Starting, Ready}: X's Rs cell, done(ok); else done(`ErrActionAborted`) | act := none; done(`ErrActionFailed`, status); X untouched | stop_action; act := none; done(`ErrActionTimeout`) | stop_action; act := none; done(`ErrActionAborted`) | ⊘ | ⊘ |
-| **run(a)** | act := none; done(ok) | act := none; done(`ErrActionFailed`, status) | stop_action; act := none; done(`ErrActionTimeout`) | stop_action; act := none; done(`ErrActionAborted`) | ⊘ | ⊘ |
-| **one(a)** | ⊘ | ⊘ | ⊘ | ⊘ (fence_a holds X down, so X cannot leave the set) | release(O); unfence_a(X); act := none; done(ok) | release(O); unfence_a(X); act := none; done(`ErrActionFailed`, O's reason) |
+**(b) Action events × act: 6 × 9 = 54 cells.** Events, after the stale-agen filter: AX0, AX1 = the action process's main exits 0 / non-zero (recorded like X0/X1); ATE = the action tree is empty; ATO = the action's `timeout`; AKTO = `kill.timeout` of the action tree after its kill; Lv = X leaves the kind's precondition set (a level-triggered guard, phase 1 of §3.5); XE = X's service tree becomes empty, i.e. X enters a state outside {Starting, Ready, StopWait, Stopping, Killing}, or Leaked; OS(s) = O enters s ∈ {Done, Failed, Inactive, Leaked}; Q = mode := Quiescing. `stop_action` = X's stop configuration (`term` with `stop.signal`, or the H6 stages) applied to the action tree, then `kill`, arming AKTO. `rec ⊕ x` keeps the first non-ok value.
 
-`stop_action` stops the action tree with X's stop stages (14.6) then `kill`; the AX0/AX1 that follows is recorded as `sig` and dropped by O3 as belonging to a retired action generation. `done(…)` journals `action.done` and answers the caller. A ⊘ here has the reading of §3.4's notes (a refused precondition of the pure step, an internal defect if reached). For `restart`, the Rs cell runs **after** `pre` exits 0 and its precondition is re-read then, so a demote never restarts a PostgreSQL that crashed meanwhile into a state where Rs means something else.
+| act | AX0 | AX1 | ATE | ATO | AKTO | Lv | XE | OS(s) | Q |
+|---|---|---|---|---|---|---|---|---|---|
+| **none** | ⊘ | ⊘ | ⊘ | ⊘ | ⊘ | · | fwait outcomes (below) | ⊘ | · |
+| **pre** | rec ⊕ ok; stop_action if the tree is populated | rec ⊕ fail(status) | rec = ok ∧ X ∈ {Starting, Ready} ∧ no fence: act := stopx, X's Rs cell; else act := none, outcome from rec (ok but X moved → `unknown{pre ran, X moved}`) | rec ⊕ timeout; stop_action | act := aleaked; outcome `unknown{action tree leaked}`; report | rec ⊕ aborted; stop_action | · (Lv has fired) | ⊘ | rec ⊕ quiescing; stop_action |
+| **stopx** | ⊘ | ⊘ | ⊘ | ⊘ | ⊘ | · | act := none; outcome `done{stage}` (the last stop stage sent: k, or kill); if X entered Leaked, `unknown{X leaked}` | ⊘ | · (X's stop proceeds) |
+| **run** | rec ⊕ ok; stop_action if the tree is populated | rec ⊕ fail(status) | act := none; outcome from rec: ok → `done`, fail → `failed{status}`, else `unknown{rec}` | rec ⊕ timeout; stop_action | act := aleaked; outcome `unknown{action tree leaked}`; report | rec ⊕ aborted; stop_action | · | ⊘ | rec ⊕ quiescing; stop_action |
+| **maint** | ⊘ | ⊘ | ⊘ | rec ⊕ timeout; release(O) (G_down stops O) | ⊘ | ⊘ (f(C, X) and dirty(X) hold X down) | ⊘ (X's tree is empty) | release(O); act := none; s = Done ∧ rec = ok: clear dirty(X), `done`; s = Failed: `failed{O's reason}`; else `unknown{rec or O leaked}`; **dirty(X) and f(C, X) are kept in every case but the first** | rec ⊕ quiescing; release(O) |
+| **aleaked** | · | · | act := none | ⊘ | ⊘ | · | · | ⊘ | · |
 
-**Proof obligations added to §3.8.** Gate 1's abstraction gains act (4 values) and the two inputs Act(k) and the action events; Theorem B gains the bound of pre(a) and run(a), `timeout` + Σ stop stages + `kill.timeout`; one(a) is bounded by O's own bound (O is a oneshot with `restart.on = never`, so it settles); I6 is restated as above; and a new invariant **A1**: act ≠ none ⇒ exactly one in-progress `action.call` without `action.done` in the journal.
+« · » is a no-op; ⊘ keeps §3.4's reading (a refused precondition of the pure step, an internal defect if reached). The **fwait** rule is independent of act: at XE, every C ∈ fwait gets `done{stage}` for its `fence` (or `unknown{X leaked}`), and fwait := ∅. Outcomes are written at ATE, XE or OS, i.e. **after** the trees they concern are empty, never at the stop request (B-D2, A-D7 a). For `restart` the Rs runs only after `pre`'s tree is empty and the precondition is re-read, and the outcome reports the stop stage reached, so a caller learns whether PostgreSQL was stopped cleanly (B-D6).
+
+**Invariants and bounds (added to §3.7 and §3.8).**
+
+- **I6 (restated).** At most one populated **service** tree and at most one populated **action** tree per service, and the action tree is populated only if act ∈ {pre, run, aleaked}. Proof sketch: spawn_action is reached only from act = none (rule 5), and act returns to none only at ATE, or from stopx and maint, which have no action tree.
+- **A1.** act ∉ {none, aleaked} ⇔ cur is present, and every accepted call_id gets exactly one outcome: it is in the outcome table from acceptance, and the only cells that set act := none or aleaked write it. Stated over the model state, not the journal.
+- **A2.** f(C, X) ≠ ∅ or dirty(X) ⇒ goal(X) = down. A `maint` outcome other than `done` keeps both (the use case's « a failed rewind never lets PostgreSQL start »).
+- **Theorem B (bounds).** pre and run: `timeout` + X's stop bound + `kill.timeout`, then aleaked (bounded as Leaked is: reported, not by time). stopx: X's stop bound from Starting or Ready (§3.6). maint: `timeout` + O's stop bound (B-D9: O has no other holder, so hold(O) always starts a run, and ATO releases it). A `fence` outcome: X's stop bound.
+- **Gate 1.** The abstraction gains act (6 values), rec (6), dirty, a bit per fence holder, |fwait| ≤ |callers|, and the 55 + 54 cells. Every new cell reads X, O and the caller only, all in O (14.3.2).
+
+#### 14.3.6 Persistence, crash and handover
+
+- **State file.** Fences, dirty marks, and the **outcome table** (per caller, the last `call.outcomes` call_ids, class T, with their answer and outcome) live in one file in the instance state directory (root-owned, 0600), written by write-temp, `fsync`, `rename`, `fsync` of the directory. A fence, unfence or dirty mark is persisted **before** its answer or its effect; an accepted call is persisted before `accepted` is sent.
+- **Cold start after a crash.** The file is read before the first round. Fences and dirty marks hold; every call_id accepted without an outcome gets `unknown{svd restarted}`. So a crash mid-rewind leaves PostgreSQL fenced and dirty (B-D3), and `boot` does not start it until a `maint` succeeds or the owner clears the mark. A crash between `pre`'s exit and Rs kills PostgreSQL through Pdeathsig (`:1282-1285`), as today; the caller reads `unknown`.
+- **Handover (H1 a).** `svd upgrade` is refused with `ErrActionInProgress` while any act ∈ {pre, stopx, run, maint}, for at most `upgrade.wait` (class T) before it gives up; HV1's state gains act, cur, agen, fences, dirty marks, fwait and the outcome table, and the core's ends of the action channels are among the fds kept (A-D11, B-D3).
+
+#### 14.3.7 Theorem G, restated
+
+Theorem G (§3.3 `:844-889`) is about delegated principals. The first text of this decision changed it (A-D2): a principal's `call` was a high input that changed X ∈ O, against row H1 (`:854`) and proof step (b) (`:883`). Under 14.3.2 no principal calls an action, but the theorem's terms grow, so it is restated rather than asserted unchanged:
+
+- **obs_O** (`:876`) gains, for every C ∈ O: act, rec, cur, the fence holders, dirty, fwait, and C's rows of the outcome table.
+- **Low inputs** gain the records on the action channels of O services, and the owner's `svd call`. Inventory row **H14** (new): « action calls » — p has none: callers, targets and maintenance services are in O (`ErrCallerGranted`, `ErrCallTargetGranted`), no lane or principal listener accepts a call, and the core reads action channels of O epochs only → **cut**.
+- **Proof step (a)** gains: by `ErrCallerGranted` and `ErrCallTargetGranted`, no action relation crosses the grant boundary, so the action relation, like every edge, stays in O.
+- **Proof step (b)**, « its own events », gains: action records on C's channel come from an O tree, so they are low inputs by the argument already given for C's channel events; Act cells and the action-event table read only X, O and the caller, all in O. Row H1's sentence (« grant check and effect-set check refuse any target outside G before any effect ») stays true, since no principal API operation reaches an action.
+- **Item 1** keeps its statement with these enlarged obs_O and low inputs; **item 2** follows from it as before. Theorem U's Gate 1 check (§3.8) is run with the new cells, and must stay green on the plans of §10 plus the plan of this section; a red there refutes this restatement.
+
+#### 14.3.8 The PostgreSQL scenarios, read from the tables
+
+| scenario | calls | what the tables give |
+|---|---|---|
+| voter loses its lease on the primary | `fence` | f(op, pg) persisted, preempts a running action, G_down stops PostgreSQL; outcome at XE with the stop stage |
+| diverged former primary rejoins | `fence` (if not held), `rewind{source}`, `unfence` | rewind runs only under the caller's fence; dirty set before O; `done` clears dirty; `unfence` lets `boot` start it as a standby (`-R` wrote `standby.signal`) |
+| rewind fails | `rewind` → `failed` | fence and dirty kept; PostgreSQL stays down; `unfence` → `ErrDirty`; the voter calls `reclone`, whose `done` clears dirty |
+| svd crashes or is upgraded mid-rewind | — | upgrade refused while act = maint; after a crash, fence and dirty reloaded, outcome `unknown{svd restarted}` |
+| planned switchover, healthy standby | `promote` on the new primary; `demote{conninfo}` on the old | `promote` outcome `done`, or `unknown` (read the role before acting); `demote` = `pre` writes `standby.signal`, then Rs, outcome after the stop with its stage |
+| crash of an unfenced standby | — | `standby.signal` stays in the data directory until promotion (warm-standby page), so `boot` restarts it as a standby |
 
 ### 14.4 H4 — Oneshots gated on a condition (pg_rewind, re-clone)
 
@@ -2233,7 +2300,7 @@ Six cells accept, 27 refuse. Backoff refuses `oneshot` because a spawn is pendin
 
 **PostgreSQL facts (pg_rewind page).** The target must have been shut down cleanly, or pg_rewind first runs single-user crash recovery (unless `--no-ensure-shutdown`); it needs `wal_log_hints` or data checksums; `-R` writes `standby.signal` and needs `--source-server`; and « if pg_rewind fails while processing, then the data folder of the target is likely not in a state that can be recovered … taking a new fresh backup is recommended ».
 
-**Shape.** Two oneshots, `pg-rewind` and `pg-reclone`, with `restart.on = never`, each reached through a `oneshot`-kind action of `postgresql` (`rewind`, and `reclone` declared the same way; 14.3.1), which holds PostgreSQL down by a transient fence while the oneshot runs and refuses the call unless PostgreSQL is stopped. The operator calls the one it chose; when O settles the fence is released and PostgreSQL's own holders (`boot`) bring it back, so the operator needs no `start` right. A gate on a file (« run only if `rewind.needed` exists ») is **not** proposed: the operator already decides, and a file condition is a second, unsynchronised decider.
+**Shape.** Two oneshots, `pg-rewind` and `pg-reclone`, with `restart.on = never`, each reached through a `maint`-kind action of `postgresql` (`rewind`, `reclone`; 14.3.1), which runs only under the caller's own fence, marks PostgreSQL dirty before the oneshot starts and clears the mark only at the oneshot's Done. The operator calls the one it chose; a failure keeps the fence and the mark, so PostgreSQL never starts on a half-rewound directory; after a `done`, the operator's `unfence` lets PostgreSQL's own holders (`boot`) bring it back, so the operator needs no `start` right (14.3.8). A gate on a file (« run only if `rewind.needed` exists ») is **not** proposed: the operator already decides, and a file condition is a second, unsynchronised decider.
 
 **Conflict.** With the oneshot obligation (`:656`, E7): a oneshot must tolerate being re-run (it is re-run once when its exit is dequeued after `term`, settle rule 3 at `:674`). pg_rewind interrupted mid-way is **not** re-runnable; its failure routes to a re-clone, not a retry. Options: (i) the oneshot's `stop.timeout` is long enough that a dependency loss never interrupts it, and `pg-rewind`'s Failed is read by the operator, which then starts `pg-reclone` (no FSM change; the obligation is met by making the second run a no-op that exits `fail`, which pg_rewind's own checks give on a damaged target *(unverified, test against PostgreSQL 17 in P1)*); (ii) a `rerun = forbidden` kind attribute that makes settle rule 3's E7 branch go to Failed(interrupted) instead of re-running. (ii) changes settle; (i) does not. The re-clone must remove the old data directory first (bridge `:510`), so it too is idempotent by construction.
 
@@ -2273,7 +2340,7 @@ Bridge missing items 1, 4, 5 (`:549-562`): a P1 runtime, a Debian package with i
 |---|---|---|
 | H1 handover | §5.1 `:1287-1291`, REVIEW-1 M10 | wording only under (a); the rule itself under (b), (c) |
 | H2 fence | §2.3 (positive holders only), §3.3 `:697` (Quiescing clears holders) | goal loses monotonicity; stratified |
-| H3 control | §8.2 E1 `runs_as ⟺ grant` (`:277-286`), grant closure (`:1538`) | **decided 2026-12-04: declared actions + per-action `call` rights, E1 untouched**; restates I6 (one action tree beside the service tree), adds 33 + 24 cells and `ErrCallEscalates` |
+| H3 control | §8.2 E1 `runs_as ⟺ grant` (`:277-286`), grant closure (`:1538`) | **decided 2026-12-04, conditional on H2: declared actions, per-action `may_call` rights held by services of O, E1 untouched**; restates I6 and Theorem G (§14.3.7), adds 55 + 54 cells, A1, A2, `ErrCallEscalates` (every edge kind), `ErrCallerGranted`, `ErrCallTargetGranted`, `ErrMaintenanceService` |
 | H4 oneshots | oneshot obligation (`:656`), settle rule 3 (`:674`) | none under (i); settle under (ii) |
 | H5 probes | §4.3 « Every Fall is charged » (`:1253`), `/v1/health` | none under (i); one cell under (ii) |
 | H6 stop stages | `term` to the whole tree (`:651`), Stopping × StopTO | event-table rows of Stopping |
