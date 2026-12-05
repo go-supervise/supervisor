@@ -3,7 +3,7 @@
 `svd` is a cross-platform service supervisor (Linux, macOS, Windows).
 
 **Status: design, with phase P0 implemented.** The authoritative design is
-[docs/design/SUPERVISOR.md](docs/design/SUPERVISOR.md) (draft 7); the
+[docs/design/SUPERVISOR.md](docs/design/SUPERVISOR.md) (draft 18; section 14 states the open requirements of stateful HA services); the
 bibliographies and reviews it rests on sit beside it in `docs/design/`.
 
 Phase P0 is `Compile`: a pure function from layers (recipes and site files,
