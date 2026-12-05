@@ -44,6 +44,17 @@ type tracee struct {
 // started, when not nil, is called once the process exists (the caller closes
 // its copies of the descriptors the child owns).
 func Record(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Duration, started func()) (*Recording, error) {
+	return RecordWatching(cmd, arch, skipExecs, timeout, started, nil)
+}
+
+// RecordWatching is Record that also calls reaped(tid) each time the recorder
+// has REAPED a tracee's exit (its wait4 returned the exit status). That is the
+// moment the tracee's real parent can first collect it: ptrace(2), "Real
+// parent", says the exit is reported to the tracer first, and the real parent
+// is notified only after the tracer's wait. A tracee's zombie being visible
+// (a pidfd readable) is earlier than that and says nothing of the real parent.
+// reaped runs on the recording thread and must not block.
+func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Duration, started func(), reaped func(tid int)) (*Recording, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
@@ -129,6 +140,9 @@ func Record(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Duration, st
 			mu.Lock()
 			delete(tr, tid)
 			mu.Unlock()
+			if reaped != nil {
+				reaped(tid)
+			}
 		case ws.Stopped():
 			sig := ws.StopSignal()
 			switch {

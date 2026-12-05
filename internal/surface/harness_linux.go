@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -145,18 +146,25 @@ func RunScenario(o RunOptions, sc Scenario) (*RunResult, error) {
 		err    error
 	}
 	done := make(chan fed, 1)
+	reaps := &reapSet{}
+	recDone := make(chan struct{}) // closed when the recording has ended
 	go func() {
 		var out fed
 		for i, r := range sc.Records {
 			if sc.AwaitExit > 0 && i == sc.AwaitExit {
-				if out.status, out.err = awaitChildExit(statusR, o.Timeout); out.err != nil {
+				if out.status, out.err = awaitChildExit(statusR, o.Timeout, reaps, recDone); out.err != nil {
 					if out.err == errMonitorGone {
 						out.err = nil
 					}
 					break
 				}
 			}
-			if _, out.err = unix.Write(peer, r); out.err != nil {
+			// MSG_NOSIGNAL: a monitor that is gone gives EPIPE, not SIGPIPE; the
+			// recording then says how it ended and Judge names it.
+			if _, out.err = unix.SendmsgN(peer, r, nil, nil, unix.MSG_NOSIGNAL); out.err != nil {
+				if out.err == unix.EPIPE || out.err == unix.ECONNRESET {
+					out.err = nil
+				}
 				break
 			}
 		}
@@ -170,7 +178,11 @@ func RunScenario(o RunOptions, sc Scenario) (*RunResult, error) {
 	cmd.Env = []string{}
 	cmd.Stderr = errW
 	cmd.ExtraFiles = extra
-	rec, err := Record(cmd, o.Arch, 1, o.Timeout, closeOwn)
+	rec, err := RecordWatching(cmd, o.Arch, 1, o.Timeout, closeOwn, reaps.reaped)
+	close(recDone)
+	if err != nil {
+		closeOwn() // a start that failed never ran `started`: let the feeder see EOF, not wait out the timeout
+	}
 	f := <-done // bounded: the gate's wait is bounded by o.Timeout
 	if !sc.KeepOpen {
 		peer = -1
@@ -236,18 +248,60 @@ var spawnLine = regexp.MustCompile(`(?m)^S \d+ (\d+)\n`)
 // feed; the recording judges how it ended.
 var errMonitorGone = errors.New("monitor gone")
 
+// failLine is the status line M_p writes when it could not start a child
+// ("F <errno>"); no child will exist, so there is nothing to wait for.
+var failLine = regexp.MustCompile(`(?m)^F \d+\n`)
+
+// reapSet maps a pid to a channel closed once the recorder has reaped that pid.
+// The channel is created by whichever side comes first: the status line naming
+// the pid can be parsed after the recorder already reaped it.
+type reapSet struct {
+	mu sync.Mutex
+	ch map[int]chan struct{}
+}
+
+func (r *reapSet) get(pid int) chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ch == nil {
+		r.ch = map[int]chan struct{}{}
+	}
+	c := r.ch[pid]
+	if c == nil {
+		c = make(chan struct{})
+		r.ch[pid] = c
+	}
+	return c
+}
+
+// reaped is the RecordWatching callback; it never blocks.
+func (r *reapSet) reaped(tid int) {
+	c := r.get(tid)
+	select {
+	case <-c:
+	default:
+		close(c)
+	}
+}
+
 // awaitChildExit reads the status pipe until M_p announces its child, then
-// blocks until that child has exited (a pidfd turns readable at the exit, and
-// pidfd_open(2) fails with ESRCH once M_p has already reaped it: both are an
-// exit). It returns what it read, for the scenario's status. The wait is
+// blocks until the recorder has REAPED that child. The gate is the recorder's
+// reap, not a pidfd turning readable: the child is ptraced, so its exit reaches
+// its real parent (M_p) only after the tracer's wait (ptrace(2), "Real parent");
+// a readable pidfd is the zombie, earlier, when M_p's waitid still finds
+// nothing. It returns what it read, for the scenario's status. errMonitorGone:
+// M_p ended or never started a child, or the recording ended. The wait is
 // bounded by timeout.
-func awaitChildExit(status *os.File, timeout time.Duration) (string, error) {
+func awaitChildExit(status *os.File, timeout time.Duration, reaps *reapSet, recDone <-chan struct{}) (string, error) {
 	deadline := time.Now().Add(timeout)
 	_ = status.SetReadDeadline(deadline)
 	var got []byte
 	buf := make([]byte, 256)
 	var m [][]byte
 	for m = spawnLine.FindSubmatch(got); m == nil; m = spawnLine.FindSubmatch(got) {
+		if failLine.Match(got) {
+			return string(got), errMonitorGone
+		}
 		n, err := status.Read(buf)
 		got = append(got, buf[:n]...)
 		if err == io.EOF { // every write end is closed: M_p is gone (a canary killed it)
@@ -262,29 +316,14 @@ func awaitChildExit(status *os.File, timeout time.Duration) (string, error) {
 	if err != nil {
 		return string(got), err
 	}
-	fd, err := unix.PidfdOpen(pid, 0)
-	if err == unix.ESRCH {
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-reaps.get(pid):
 		return string(got), nil
-	}
-	if err != nil {
-		return string(got), fmt.Errorf("surface: pidfd_open(%d): %v", pid, err)
-	}
-	defer unix.Close(fd)
-	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	for {
-		left := time.Until(deadline)
-		if left <= 0 {
-			return string(got), fmt.Errorf("surface: child %d still running after %v", pid, timeout)
-		}
-		n, err := unix.Poll(fds, int(left.Milliseconds())+1)
-		if err == unix.EINTR {
-			continue
-		}
-		if err != nil {
-			return string(got), fmt.Errorf("surface: poll pidfd of %d: %v", pid, err)
-		}
-		if n > 0 {
-			return string(got), nil
-		}
+	case <-recDone:
+		return string(got), errMonitorGone
+	case <-timer.C:
+		return string(got), fmt.Errorf("surface: child %d still running after %v", pid, timeout)
 	}
 }
