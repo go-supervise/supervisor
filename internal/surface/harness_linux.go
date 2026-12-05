@@ -3,7 +3,9 @@
 package surface
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -148,6 +150,9 @@ func RunScenario(o RunOptions, sc Scenario) (*RunResult, error) {
 		for i, r := range sc.Records {
 			if sc.AwaitExit > 0 && i == sc.AwaitExit {
 				if out.status, out.err = awaitChildExit(statusR, o.Timeout); out.err != nil {
+					if out.err == errMonitorGone {
+						out.err = nil
+					}
 					break
 				}
 			}
@@ -227,6 +232,10 @@ func removeCgroup(path string) {
 // (a partial read must not be taken for it).
 var spawnLine = regexp.MustCompile(`(?m)^S \d+ (\d+)\n`)
 
+// errMonitorGone: M_p ended before it announced a child, so there is nobody to
+// feed; the recording judges how it ended.
+var errMonitorGone = errors.New("monitor gone")
+
 // awaitChildExit reads the status pipe until M_p announces its child, then
 // blocks until that child has exited (a pidfd turns readable at the exit, and
 // pidfd_open(2) fails with ESRCH once M_p has already reaped it: both are an
@@ -241,6 +250,9 @@ func awaitChildExit(status *os.File, timeout time.Duration) (string, error) {
 	for m = spawnLine.FindSubmatch(got); m == nil; m = spawnLine.FindSubmatch(got) {
 		n, err := status.Read(buf)
 		got = append(got, buf[:n]...)
+		if err == io.EOF { // every write end is closed: M_p is gone (a canary killed it)
+			return string(got), errMonitorGone
+		}
 		if err != nil {
 			return string(got), fmt.Errorf("surface: no child announced before the gate: %v (status %q)", err, got)
 		}
