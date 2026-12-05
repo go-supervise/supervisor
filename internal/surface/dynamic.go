@@ -242,11 +242,19 @@ func GenerateRGo(arch string, calls []Call) (string, error) {
 // Scenario is one fresh run of svd-monitor: its start-up configuration, the
 // records the core would send, and what must come back.
 type Scenario struct {
-	Name       string
-	Config     *monitor.Config
-	Records    [][]byte
-	NoHelper   bool   // helper descriptor closed: the spawn fails in Go's fork child
-	KeepOpen   bool   // L_p stays open: M_p ends by itself (a hang-up would race an empty record)
+	Name     string
+	Config   *monitor.Config
+	Records  [][]byte
+	NoHelper bool // helper descriptor closed: the spawn fails in Go's fork child
+	KeepOpen bool // L_p stays open: M_p ends by itself (a hang-up would race an empty record)
+	// AwaitExit, when positive, holds back Records[AwaitExit:] until the child
+	// M_p announced ("S svc pid") has exited. A reap acknowledgement that
+	// overtakes the child is refused ChildRunning by design (M_p waits a bounded
+	// time, never for good), so a scenario that expects the acknowledgement to
+	// succeed must order it after the exit, not hope the child is quick: under
+	// the recorder every call of the child stops and its start-up can outlast
+	// that bound.
+	AwaitExit  int
 	WantExit   int    // M_p's exit status
 	WantStatus string // M_p's status lines, "PID" standing for the child's pid
 }
@@ -284,6 +292,9 @@ func Scenarios() []Scenario {
 	s := []Scenario{{
 		Name:   "vocabulary",
 		Config: baseConfig(),
+		// the first acknowledgement must find the child gone (K), the second
+		// the service free (N)
+		AwaitExit: 2,
 		Records: [][]byte{
 			rec(monitor.KindSpawn, 0, 1, 0, 1, g),
 			rec(monitor.KindSignalMain, 0, 1, 15, 2, g),

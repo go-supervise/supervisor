@@ -134,25 +134,49 @@ func RunScenario(o RunOptions, sc Scenario) (*RunResult, error) {
 	}
 	defer closeOwn()
 
-	for _, r := range sc.Records {
-		if _, err := unix.Write(peer, r); err != nil {
-			return nil, err
+	// The feeder writes the records while M_p runs, so that a record after the
+	// gate (Scenario.AwaitExit) is written only once the child has exited: an
+	// acknowledgement that overtakes the child is answered "child running" by
+	// design, and what a scenario judges is the acknowledgement of an exit.
+	type fed struct {
+		status string // what the feeder read of the status pipe before the gate
+		err    error
+	}
+	done := make(chan fed, 1)
+	go func() {
+		var out fed
+		for i, r := range sc.Records {
+			if sc.AwaitExit > 0 && i == sc.AwaitExit {
+				if out.status, out.err = awaitChildExit(statusR, o.Timeout); out.err != nil {
+					break
+				}
+			}
+			if _, out.err = unix.Write(peer, r); out.err != nil {
+				break
+			}
 		}
-	}
-	if !sc.KeepOpen {
-		unix.Close(peer)
-		peer = -1
-	}
+		if !sc.KeepOpen {
+			unix.Close(peer) // a hang-up ends M_p; on an error too, so it cannot wait for the rest
+		}
+		done <- out
+	}()
 
 	cmd := exec.Command(o.Launcher, "launch", o.Monitor)
 	cmd.Env = []string{}
 	cmd.Stderr = errW
 	cmd.ExtraFiles = extra
 	rec, err := Record(cmd, o.Arch, 1, o.Timeout, closeOwn)
+	f := <-done // bounded: the gate's wait is bounded by o.Timeout
+	if !sc.KeepOpen {
+		peer = -1
+	}
 	if err != nil {
 		return nil, err
 	}
-	res := &RunResult{Rec: rec, Status: readStatus(statusR)}
+	if f.err != nil {
+		return nil, fmt.Errorf("surface: feeding scenario %q: %v", sc.Name, f.err)
+	}
+	res := &RunResult{Rec: rec, Status: f.status + readStatus(statusR)}
 	res.Failures = Judge(o.Arch, rec, sc.WantExit)
 	if msg := readStatus(errR); len(res.Failures) > 0 && msg != "" {
 		res.Failures = append(res.Failures, "dynamic: stderr "+strconv.Quote(msg))
@@ -196,5 +220,59 @@ func removeCgroup(path string) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// spawnLine is the status line M_p writes for a started child, newline included
+// (a partial read must not be taken for it).
+var spawnLine = regexp.MustCompile(`(?m)^S \d+ (\d+)\n`)
+
+// awaitChildExit reads the status pipe until M_p announces its child, then
+// blocks until that child has exited (a pidfd turns readable at the exit, and
+// pidfd_open(2) fails with ESRCH once M_p has already reaped it: both are an
+// exit). It returns what it read, for the scenario's status. The wait is
+// bounded by timeout.
+func awaitChildExit(status *os.File, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	_ = status.SetReadDeadline(deadline)
+	var got []byte
+	buf := make([]byte, 256)
+	var m [][]byte
+	for m = spawnLine.FindSubmatch(got); m == nil; m = spawnLine.FindSubmatch(got) {
+		n, err := status.Read(buf)
+		got = append(got, buf[:n]...)
+		if err != nil {
+			return string(got), fmt.Errorf("surface: no child announced before the gate: %v (status %q)", err, got)
+		}
+	}
+	_ = status.SetReadDeadline(time.Time{})
+	pid, err := strconv.Atoi(string(m[1]))
+	if err != nil {
+		return string(got), err
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err == unix.ESRCH {
+		return string(got), nil
+	}
+	if err != nil {
+		return string(got), fmt.Errorf("surface: pidfd_open(%d): %v", pid, err)
+	}
+	defer unix.Close(fd)
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return string(got), fmt.Errorf("surface: child %d still running after %v", pid, timeout)
+		}
+		n, err := unix.Poll(fds, int(left.Milliseconds())+1)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return string(got), fmt.Errorf("surface: poll pidfd of %d: %v", pid, err)
+		}
+		if n > 0 {
+			return string(got), nil
+		}
 	}
 }
