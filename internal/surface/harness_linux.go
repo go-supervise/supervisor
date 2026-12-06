@@ -159,10 +159,8 @@ func RunScenario(o RunOptions, sc Scenario) (*RunResult, error) {
 					break
 				}
 			}
-			// MSG_NOSIGNAL: a monitor that is gone gives EPIPE, not SIGPIPE; the
-			// recording then says how it ended and Judge names it.
-			if _, out.err = unix.SendmsgN(peer, r, nil, nil, unix.MSG_NOSIGNAL); out.err != nil {
-				if out.err == unix.EPIPE || out.err == unix.ECONNRESET {
+			if out.err = sendRecord(peer, r); out.err != nil {
+				if out.err == errMonitorGone { // the recording says how it ended and Judge names it
 					out.err = nil
 				}
 				break
@@ -248,8 +246,21 @@ var spawnLine = regexp.MustCompile(`(?m)^S \d+ (\d+)\n`)
 // feed; the recording judges how it ended.
 var errMonitorGone = errors.New("monitor gone")
 
+// sendRecord sends one record as one datagram; an empty r goes out as a
+// zero-length datagram (an empty record, which M_p decodes as BadLength). With
+// MSG_NOSIGNAL a monitor that is gone gives EPIPE or ECONNRESET, not SIGPIPE,
+// and that is errMonitorGone.
+func sendRecord(fd int, r []byte) error {
+	_, err := unix.SendmsgN(fd, r, nil, nil, unix.MSG_NOSIGNAL)
+	if err == unix.EPIPE || err == unix.ECONNRESET {
+		return errMonitorGone
+	}
+	return err
+}
+
 // failLine is the status line M_p writes when it could not start a child
-// ("F <errno>"); no child will exist, so there is nothing to wait for.
+// ("F <service>", the service number: run_linux.go); no child will exist, so
+// there is nothing to wait for.
 var failLine = regexp.MustCompile(`(?m)^F \d+\n`)
 
 // reapSet maps a pid to a channel closed once the recorder has reaped that pid.
@@ -272,6 +283,13 @@ func (r *reapSet) get(pid int) chan struct{} {
 		r.ch[pid] = c
 	}
 	return c
+}
+
+// forget drops the entry of pid once the gate has used it.
+func (r *reapSet) forget(pid int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.ch, pid)
 }
 
 // reaped is the RecordWatching callback; it never blocks.
@@ -298,6 +316,27 @@ func awaitChildExit(status *os.File, timeout time.Duration, reaps *reapSet, recD
 	var got []byte
 	buf := make([]byte, 256)
 	var m [][]byte
+	// A recording that ended before the S line (Record returned early without
+	// M_p's write end closing) must not leave this read waiting out the timeout:
+	// an expired deadline wakes it, and recDone says why. What is still in the
+	// pipe stays there for readStatus.
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-recDone:
+			_ = status.SetReadDeadline(time.Now())
+		case <-stop:
+		}
+	}()
+	ended := func() bool {
+		select {
+		case <-recDone:
+			return true
+		default:
+			return false
+		}
+	}
 	for m = spawnLine.FindSubmatch(got); m == nil; m = spawnLine.FindSubmatch(got) {
 		if failLine.Match(got) {
 			return string(got), errMonitorGone
@@ -305,6 +344,9 @@ func awaitChildExit(status *os.File, timeout time.Duration, reaps *reapSet, recD
 		n, err := status.Read(buf)
 		got = append(got, buf[:n]...)
 		if err == io.EOF { // every write end is closed: M_p is gone (a canary killed it)
+			return string(got), errMonitorGone
+		}
+		if err != nil && ended() {
 			return string(got), errMonitorGone
 		}
 		if err != nil {
@@ -318,6 +360,7 @@ func awaitChildExit(status *os.File, timeout time.Duration, reaps *reapSet, recD
 	}
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
+	defer reaps.forget(pid) // the entry has served; a later tid of the same number must not find it closed
 	select {
 	case <-reaps.get(pid):
 		return string(got), nil

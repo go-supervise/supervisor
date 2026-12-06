@@ -1,0 +1,102 @@
+//go:build linux
+
+package surface
+
+import (
+	"os"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func seqpacket(t *testing.T) (int, int) {
+	t.Helper()
+	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sp[0], sp[1]
+}
+
+// An empty record must reach the peer as its own zero-length datagram: the
+// record after it must not be merged into, or replace, it.
+func TestSendRecordEmptyIsADatagram(t *testing.T) {
+	a, b := seqpacket(t)
+	defer unix.Close(a)
+	defer unix.Close(b)
+	if err := sendRecord(a, []byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sendRecord(a, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	n, _, _, _, err := unix.Recvmsg(b, buf, nil, unix.MSG_DONTWAIT)
+	if err != nil || n != 0 {
+		t.Fatalf("first datagram: n=%d err=%v, want an empty datagram", n, err)
+	}
+	n, _, _, _, err = unix.Recvmsg(b, buf, nil, unix.MSG_DONTWAIT)
+	if err != nil || n != 1 || buf[0] != 'x' {
+		t.Fatalf("second datagram: n=%d err=%v, want \"x\"", n, err)
+	}
+}
+
+// A peer that is gone is errMonitorGone, not a signal and not a feed error.
+func TestSendRecordGone(t *testing.T) {
+	a, b := seqpacket(t)
+	defer unix.Close(a)
+	unix.Close(b)
+	if err := sendRecord(a, []byte("x")); err != errMonitorGone {
+		t.Fatalf("send to a closed peer: %v, want errMonitorGone", err)
+	}
+}
+
+// A recording that ends before the S line must wake the status read at once,
+// while a write end of the pipe is still open (M_p left stopped).
+func TestAwaitChildExitRecordingEndedBeforeSLine(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	recDone := make(chan struct{})
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		close(recDone)
+	}()
+	start := time.Now()
+	_, err = awaitChildExit(r, time.Minute, &reapSet{}, recDone)
+	if err != errMonitorGone {
+		t.Fatalf("err = %v, want errMonitorGone", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("took %v: it waited out the timeout", d)
+	}
+}
+
+// A reap recorded before the S line is parsed opens the gate; the entry is then
+// forgotten, so a later tid of the same number does not find it closed.
+func TestAwaitChildExitReapBeforeSLineThenForgotten(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	reaps := &reapSet{}
+	reaps.reaped(4242)
+	if _, err := w.WriteString("S 1 4242\n"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := awaitChildExit(r, time.Minute, reaps, make(chan struct{}))
+	if err != nil || got != "S 1 4242\n" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	select {
+	case <-reaps.get(4242):
+		t.Fatal("the entry survived the gate")
+	default:
+	}
+}
