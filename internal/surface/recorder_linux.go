@@ -26,14 +26,6 @@ const (
 	maxPath              = 512
 )
 
-// tracee is one traced thread; last is the last call it entered. A refused
-// call still gets its exit stop (with an error) before the fatal SIGSYS, so
-// "the call in progress" cannot name it: the last entered call does.
-type tracee struct {
-	last  *Call
-	group int // the thread group (process) the tracee belongs to; 0 until known
-}
-
 // Record starts cmd under ptrace and records, losslessly, every system call
 // every thread and every descendant enters, from the skipExecs-th execve on
 // (the launcher's own execve of svd-monitor is the first; 0 records from the
@@ -44,7 +36,7 @@ type tracee struct {
 // started, when not nil, is called once the process exists (the caller closes
 // its copies of the descriptors the child owns).
 func Record(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Duration, started func()) (*Recording, error) {
-	return RecordWatching(cmd, arch, skipExecs, timeout, started, nil)
+	return RecordWatching(cmd, arch, skipExecs, timeout, started, nil, nil)
 }
 
 // RecordWatching is Record that also calls reaped(tid) each time the recorder
@@ -53,8 +45,12 @@ func Record(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Duration, st
 // parent", says the exit is reported to the tracer first, and the real parent
 // is notified only after the tracer's wait. A tracee's zombie being visible
 // (a pidfd readable) is earlier than that and says nothing of the real parent.
-// reaped runs on the recording thread and must not block.
-func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Duration, started func(), reaped func(tid int)) (*Recording, error) {
+// created(tid), when not nil, is called when the recorder sees a fork, vfork or
+// clone create tid, so a caller keeping a record of reaps can drop one made for
+// an earlier task that had the same number: only a reap AFTER the creation
+// belongs to the new task. reaped and created run on the recording thread and
+// must not block.
+func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Duration, started func(), reaped, created func(tid int)) (*Recording, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
@@ -67,14 +63,14 @@ func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Dura
 	pid := cmd.Process.Pid
 	names := sysNames(arch)
 	out := &Recording{Leader: pid}
-	tr := map[int]*tracee{pid: {group: pid}}
+	tasks := &taskTable{tr: map[int]*tracee{pid: {group: pid}}, created: created}
 	var mu sync.Mutex
 	var timedOut bool
 	timer := time.AfterFunc(timeout, func() {
 		mu.Lock()
-		defer mu.Unlock()
 		timedOut = true
-		for tid := range tr {
+		mu.Unlock()
+		for _, tid := range tasks.tids() {
 			_ = unix.Tgkill(pid, tid, unix.SIGKILL)
 		}
 	})
@@ -108,13 +104,7 @@ func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Dura
 		if err != nil {
 			return nil, err
 		}
-		mu.Lock()
-		t := tr[tid]
-		if t == nil {
-			t = &tracee{}
-			tr[tid] = t
-		}
-		mu.Unlock()
+		t := tasks.sight(tid) // records the creation at the first sight, before any reap
 		switch {
 		case ws.Exited() || ws.Signaled():
 			if ws.Signaled() && t.last != nil { // a group kill reports each thread as signaled
@@ -137,9 +127,7 @@ func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Dura
 					out.Signal = int(ws.Signal())
 				}
 			}
-			mu.Lock()
-			delete(tr, tid)
-			mu.Unlock()
+			tasks.gone(tid)
 			if reaped != nil {
 				reaped(tid)
 			}
@@ -160,18 +148,9 @@ func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Dura
 					}
 				case unix.PTRACE_EVENT_FORK, unix.PTRACE_EVENT_VFORK, unix.PTRACE_EVENT_CLONE:
 					if msg, err := unix.PtraceGetEventMsg(tid); err == nil {
-						mu.Lock()
-						if tr[int(msg)] == nil {
-							tr[int(msg)] = &tracee{}
-						}
-						// a clone is a thread of the parent's process; a fork
-						// or vfork starts a process of its own
-						if ws.TrapCause() == unix.PTRACE_EVENT_CLONE {
-							tr[int(msg)].group = t.group
-						} else {
-							tr[int(msg)].group = int(msg)
-						}
-						mu.Unlock()
+						// a clone is a thread of the parent's process; a fork or
+						// vfork starts a process of its own
+						tasks.event(int(msg), t, ws.TrapCause() == unix.PTRACE_EVENT_CLONE)
 					}
 				}
 				resume(tid, 0)

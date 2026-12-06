@@ -161,10 +161,16 @@ func Judge(arch string, r *Recording, wantExit int) []string {
 		if d.Group == r.Leader && r.Signal == sigSYS {
 			continue
 		}
+		// a task reaped before its parent's event keeps group 0: name the task
+		// itself then, never "pid 0"
+		who := fmt.Sprintf("pid %d", d.Group)
+		if d.Group == 0 {
+			who = fmt.Sprintf("tid %d, group unknown", d.Tid)
+		}
 		if d.HasCall {
-			fail(fmt.Sprintf("dynamic: a descendant process (pid %d) was killed by SIGSYS at system call %q (%d)", d.Group, r.name(arch, d.Call.Nr), d.Call.Nr))
+			fail(fmt.Sprintf("dynamic: a descendant process (%s) was killed by SIGSYS at system call %q (%d)", who, r.name(arch, d.Call.Nr), d.Call.Nr))
 		} else {
-			fail(fmt.Sprintf("dynamic: a descendant process (pid %d) was killed by SIGSYS", d.Group))
+			fail(fmt.Sprintf("dynamic: a descendant process (%s) was killed by SIGSYS", who))
 		}
 	}
 	steady := false

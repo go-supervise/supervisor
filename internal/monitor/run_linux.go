@@ -155,6 +155,18 @@ const maxSweep = 256
 // sweepWaitMs is how long the loop idles before it sweeps again.
 const sweepWaitMs = 1000
 
+// recvRecord reads one record datagram. events are what epoll reported for fd:
+// a zero-length read is a hang-up only when the peer has hung up; with the peer
+// still open it is an EMPTY RECORD, which Decode answers with Fault, BadLength.
+func recvRecord(fd int, buf *[RecordSize + 1]byte, events uint32) (n int, truncated, hangup bool, err error) {
+	var flags int
+	n, _, flags, _, err = unix.Recvmsg(fd, buf[:], nil, unix.MSG_TRUNC)
+	if err != nil {
+		return n, false, false, err
+	}
+	return n, flags&unix.MSG_TRUNC != 0, n == 0 && events&(unix.EPOLLHUP|unix.EPOLLRDHUP) != 0, nil
+}
+
 func say(fd int, s string) { _, _ = unix.Write(fd, []byte(s)) }
 
 func readAll(fd int) ([]byte, error) {
@@ -241,7 +253,7 @@ func Run(f Fds, h Host) int {
 		if n == 0 {
 			continue
 		}
-		n, _, flags, _, err := unix.Recvmsg(f.Record, buf[:], nil, unix.MSG_TRUNC)
+		n, truncated, hangup, err := recvRecord(f.Record, &buf, evs[0].Events)
 		if err == unix.EINTR || err == unix.EAGAIN {
 			continue
 		}
@@ -249,14 +261,14 @@ func Run(f Fds, h Host) int {
 			say(f.Status, "E recv\n")
 			return ExitSetup
 		}
-		if n == 0 && evs[0].Events&(unix.EPOLLHUP|unix.EPOLLRDHUP) != 0 {
+		if hangup {
 			return ExitOK
 		}
 		if first {
 			first = false
 			canary()
 		}
-		rec, out, why := Decode(&buf, n, flags&unix.MSG_TRUNC != 0, st)
+		rec, out, why := Decode(&buf, n, truncated, st)
 		if out == Fault {
 			say(f.Status, "X "+strconv.Itoa(int(why))+"\n")
 			return ExitFault
