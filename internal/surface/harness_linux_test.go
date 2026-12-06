@@ -116,7 +116,8 @@ func TestAwaitChildExitStaleReapBeforeCreationDoesNotOpenGate(t *testing.T) {
 // The task's first stop comes before the parent's fork event, and the task is
 // reaped before that event is handled: the creation is recorded at the first
 // stop, so the late event must not reopen the entry, and the gate opens on the
-// reap. (The ordering is ptrace(2)'s; the recorder's calls are replayed here.)
+// reap. The calls go through taskTable, the very table RecordWatching's loop
+// drives (sight on every wait, event on a fork event, gone on a reap).
 func TestLateForkEventDoesNotReopenReapedTask(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -125,15 +126,13 @@ func TestLateForkEventDoesNotReopenReapedTask(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 	reaps := &reapSet{}
-	book := &creationBook{}
+	tasks := &taskTable{tr: map[int]*tracee{}, created: reaps.created}
 	const p = 4244
-	book.firstSeen(p) // first stop of P
-	reaps.created(p)
-	reaps.reaped(p) // P exits and is reaped
-	if !book.announced(p) {
-		t.Fatal("the late fork event was not recognised as a second sighting")
-	}
-	// (announced is true: the recorder does not call created again)
+	parent := &tracee{group: 1}
+	tasks.sight(p) // first stop of P
+	tasks.gone(p)  // P exits and is reaped
+	reaps.reaped(p)
+	tasks.event(p, parent, false) // the parent's event, handled late
 	if _, err := w.WriteString("S 1 4244\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -150,9 +149,8 @@ func TestLateForkEventDoesNotReopenReapedTask(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the gate did not open on the reap")
 	}
-	// the usual order: the event first, the first stop second
-	if book.announced(p + 1) {
-		t.Fatal("an event with no earlier first stop was taken for a second sighting")
+	if tasks.tr[p] != nil {
+		t.Fatal("the late event gave a reaped task an entry")
 	}
 }
 

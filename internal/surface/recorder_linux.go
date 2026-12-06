@@ -26,37 +26,6 @@ const (
 	maxPath              = 512
 )
 
-// creationBook pairs the two sightings of a new task: its own first stop and
-// the parent's fork/vfork/clone event. ptrace(2) lets either come first, and
-// the recorder resumes the task at once, so it may even exit and be reaped
-// before the event is handled. The creation is recorded by whichever comes
-// first; the second must not record it again.
-type creationBook struct{ early map[int]bool }
-
-// firstSeen notes that tid's first stop came before its parent's event.
-func (b *creationBook) firstSeen(tid int) {
-	if b.early == nil {
-		b.early = map[int]bool{}
-	}
-	b.early[tid] = true
-}
-
-// announced is called on the parent's event for tid; it reports whether tid
-// was already recorded by its first stop (and so must not be recorded again).
-func (b *creationBook) announced(tid int) bool {
-	late := b.early[tid]
-	delete(b.early, tid)
-	return late
-}
-
-// tracee is one traced thread; last is the last call it entered. A refused
-// call still gets its exit stop (with an error) before the fatal SIGSYS, so
-// "the call in progress" cannot name it: the last entered call does.
-type tracee struct {
-	last  *Call
-	group int // the thread group (process) the tracee belongs to; 0 until known
-}
-
 // Record starts cmd under ptrace and records, losslessly, every system call
 // every thread and every descendant enters, from the skipExecs-th execve on
 // (the launcher's own execve of svd-monitor is the first; 0 records from the
@@ -94,15 +63,14 @@ func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Dura
 	pid := cmd.Process.Pid
 	names := sysNames(arch)
 	out := &Recording{Leader: pid}
-	tr := map[int]*tracee{pid: {group: pid}}
-	book := &creationBook{}
+	tasks := &taskTable{tr: map[int]*tracee{pid: {group: pid}}, created: created}
 	var mu sync.Mutex
 	var timedOut bool
 	timer := time.AfterFunc(timeout, func() {
 		mu.Lock()
-		defer mu.Unlock()
 		timedOut = true
-		for tid := range tr {
+		mu.Unlock()
+		for _, tid := range tasks.tids() {
 			_ = unix.Tgkill(pid, tid, unix.SIGKILL)
 		}
 	})
@@ -136,19 +104,7 @@ func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Dura
 		if err != nil {
 			return nil, err
 		}
-		mu.Lock()
-		t := tr[tid]
-		if t == nil {
-			// first sight of this task: creation is recorded here, before
-			// any reap of it can be (see creationBook)
-			t = &tracee{}
-			tr[tid] = t
-			book.firstSeen(tid)
-			if created != nil {
-				created(tid)
-			}
-		}
-		mu.Unlock()
+		t := tasks.sight(tid) // records the creation at the first sight, before any reap
 		switch {
 		case ws.Exited() || ws.Signaled():
 			if ws.Signaled() && t.last != nil { // a group kill reports each thread as signaled
@@ -171,9 +127,7 @@ func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Dura
 					out.Signal = int(ws.Signal())
 				}
 			}
-			mu.Lock()
-			delete(tr, tid)
-			mu.Unlock()
+			tasks.gone(tid)
 			if reaped != nil {
 				reaped(tid)
 			}
@@ -194,28 +148,9 @@ func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Dura
 					}
 				case unix.PTRACE_EVENT_FORK, unix.PTRACE_EVENT_VFORK, unix.PTRACE_EVENT_CLONE:
 					if msg, err := unix.PtraceGetEventMsg(tid); err == nil {
-						mu.Lock()
-						// The new task's own first stop may have come before this
-						// event (ptrace(2)): then it was recorded as created
-						// there, and this event must not reopen an entry the
-						// task's reap may already have closed.
-						if !book.announced(int(msg)) {
-							tr[int(msg)] = &tracee{}
-							if created != nil {
-								created(int(msg))
-							}
-						}
-						// a clone is a thread of the parent's process; a fork
-						// or vfork starts a process of its own. A task seen and
-						// already reaped has no entry left to name.
-						if nt := tr[int(msg)]; nt != nil {
-							if ws.TrapCause() == unix.PTRACE_EVENT_CLONE {
-								nt.group = t.group
-							} else {
-								nt.group = int(msg)
-							}
-						}
-						mu.Unlock()
+						// a clone is a thread of the parent's process; a fork or
+						// vfork starts a process of its own
+						tasks.event(int(msg), t, ws.TrapCause() == unix.PTRACE_EVENT_CLONE)
 					}
 				}
 				resume(tid, 0)

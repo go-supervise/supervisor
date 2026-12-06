@@ -63,7 +63,7 @@ func TestJudgeFailsOnASigsysInADescendant(t *testing.T) {
 		{"fork child without a call", Death{Tid: 201, Group: 201},
 			"dynamic: a descendant process (pid 201) was killed by SIGSYS"},
 		{"a process whose group is unknown", Death{Tid: 202},
-			"dynamic: a descendant process (pid 0) was killed by SIGSYS"},
+			"dynamic: a descendant process (tid 202, group unknown) was killed by SIGSYS"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
