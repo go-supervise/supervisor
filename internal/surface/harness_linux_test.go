@@ -76,6 +76,43 @@ func TestAwaitChildExitRecordingEndedBeforeSLine(t *testing.T) {
 	}
 }
 
+// A tid reaped before the recorder saw the stub created under the same number
+// must not open the gate: the creation restarts the entry, and only a reap after
+// it does.
+func TestAwaitChildExitStaleReapBeforeCreationDoesNotOpenGate(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	reaps := &reapSet{}
+	reaps.reaped(4243) // an earlier task of that number
+	reaps.created(4243)
+	if _, err := w.WriteString("S 1 4243\n"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := awaitChildExit(r, time.Minute, reaps, make(chan struct{}))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("the gate opened on a stale reap (err %v)", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	reaps.reaped(4243)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the gate did not open on the reap after the creation")
+	}
+}
+
 // A reap recorded before the S line is parsed opens the gate; the entry is then
 // forgotten, so a later tid of the same number does not find it closed.
 func TestAwaitChildExitReapBeforeSLineThenForgotten(t *testing.T) {

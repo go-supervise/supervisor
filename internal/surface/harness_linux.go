@@ -176,7 +176,7 @@ func RunScenario(o RunOptions, sc Scenario) (*RunResult, error) {
 	cmd.Env = []string{}
 	cmd.Stderr = errW
 	cmd.ExtraFiles = extra
-	rec, err := RecordWatching(cmd, o.Arch, 1, o.Timeout, closeOwn, reaps.reaped)
+	rec, err := RecordWatching(cmd, o.Arch, 1, o.Timeout, closeOwn, reaps.reaped, reaps.created)
 	close(recDone)
 	if err != nil {
 		closeOwn() // a start that failed never ran `started`: let the feeder see EOF, not wait out the timeout
@@ -292,6 +292,18 @@ func (r *reapSet) forget(pid int) {
 	delete(r.ch, pid)
 }
 
+// created is the RecordWatching callback for a task the recorder sees created:
+// a reap recorded earlier for that number belonged to a previous task, so the
+// entry restarts open. It never blocks.
+func (r *reapSet) created(tid int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ch == nil {
+		r.ch = map[int]chan struct{}{}
+	}
+	r.ch[tid] = make(chan struct{})
+}
+
 // reaped is the RecordWatching callback; it never blocks.
 func (r *reapSet) reaped(tid int) {
 	c := r.get(tid)
@@ -320,9 +332,16 @@ func awaitChildExit(status *os.File, timeout time.Duration, reaps *reapSet, recD
 	// M_p's write end closing) must not leave this read waiting out the timeout:
 	// an expired deadline wakes it, and recDone says why. What is still in the
 	// pipe stays there for readStatus.
+	// The goroutine is waited for before returning: left running, its deadline
+	// could land after readStatus (below) set its own and cut that read short.
 	stop := make(chan struct{})
-	defer close(stop)
+	woke := make(chan struct{})
+	defer func() {
+		close(stop)
+		<-woke
+	}()
 	go func() {
+		defer close(woke)
 		select {
 		case <-recDone:
 			_ = status.SetReadDeadline(time.Now())

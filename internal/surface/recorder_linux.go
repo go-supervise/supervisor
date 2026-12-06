@@ -44,7 +44,7 @@ type tracee struct {
 // started, when not nil, is called once the process exists (the caller closes
 // its copies of the descriptors the child owns).
 func Record(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Duration, started func()) (*Recording, error) {
-	return RecordWatching(cmd, arch, skipExecs, timeout, started, nil)
+	return RecordWatching(cmd, arch, skipExecs, timeout, started, nil, nil)
 }
 
 // RecordWatching is Record that also calls reaped(tid) each time the recorder
@@ -53,8 +53,12 @@ func Record(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Duration, st
 // parent", says the exit is reported to the tracer first, and the real parent
 // is notified only after the tracer's wait. A tracee's zombie being visible
 // (a pidfd readable) is earlier than that and says nothing of the real parent.
-// reaped runs on the recording thread and must not block.
-func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Duration, started func(), reaped func(tid int)) (*Recording, error) {
+// created(tid), when not nil, is called when the recorder sees a fork, vfork or
+// clone create tid, so a caller keeping a record of reaps can drop one made for
+// an earlier task that had the same number: only a reap AFTER the creation
+// belongs to the new task. reaped and created run on the recording thread and
+// must not block.
+func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Duration, started func(), reaped, created func(tid int)) (*Recording, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
@@ -163,6 +167,9 @@ func RecordWatching(cmd *exec.Cmd, arch string, skipExecs int, timeout time.Dura
 						mu.Lock()
 						if tr[int(msg)] == nil {
 							tr[int(msg)] = &tracee{}
+						}
+						if created != nil {
+							created(int(msg))
 						}
 						// a clone is a thread of the parent's process; a fork
 						// or vfork starts a process of its own
