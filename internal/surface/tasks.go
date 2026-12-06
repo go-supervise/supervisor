@@ -18,10 +18,19 @@ type tracee struct {
 // it again, or it would reopen an entry the task's reap had closed.
 //
 // An entry in early (first stop seen, event pending) survives the task's reap
-// ON PURPOSE: that is exactly the late event's case. ptrace(2) reports one
-// event per created task, so the entry is consumed by it; one whose event never
-// comes (PtraceGetEventMsg failing) is overwritten when the number is reused,
-// since the reuse's first stop records its own creation.
+// ON PURPOSE: that is exactly the late event's case, and at reap time it cannot
+// be told from an event that will never come.
+//
+// Residual hole: an event that never comes (PtraceGetEventMsg failing, or the
+// parent SIGKILLed before its event stop) leaves a stale entry. If the number
+// is reused and the new task's EVENT comes first, the stale entry makes it look
+// like a late event: created is not called at the event but delayed to the
+// reuse's first stop (so if the S line arrives first the gate can open early:
+// a spurious red, never a false green), the group stays 0 (printed "group
+// unknown"), and the stale entry carries over. The reverse order (first stop
+// first) is safe: sight always calls created, overwriting the stale entry.
+// TestEventFirstReuseAfterEventlessStopKeepsTheStaleEntry pins this; a change
+// to it must update this comment.
 type taskTable struct {
 	mu      sync.Mutex
 	tr      map[int]*tracee

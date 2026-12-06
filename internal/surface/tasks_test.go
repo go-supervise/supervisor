@@ -41,6 +41,28 @@ func TestEventFirstRecordsCreationOnce(t *testing.T) {
 	}
 }
 
+// The documented residual hole (see taskTable): a first stop whose event never
+// came, the reap, then the reused number's EVENT before its first stop. The
+// stale entry makes the event look late: created is delayed to the first stop
+// (two calls in all) and the group stays 0.
+func TestEventFirstReuseAfterEventlessStopKeepsTheStaleEntry(t *testing.T) {
+	var got []int
+	tasks := &taskTable{tr: map[int]*tracee{}, created: recorded(&got)}
+	tasks.sight(80)
+	tasks.gone(80)
+	tasks.event(80, &tracee{group: 7}, true)
+	if len(got) != 1 {
+		t.Fatalf("created calls after the event = %v, want only the first life's", got)
+	}
+	tasks.sight(80)
+	if len(got) != 2 {
+		t.Fatalf("created calls = %v, want exactly 2", got)
+	}
+	if g := tasks.tr[80].group; g != 0 {
+		t.Fatalf("second life group = %d, want 0 (unknown)", g)
+	}
+}
+
 // A first stop whose event never came leaves a pending entry; when the number
 // is reused after the reap, the reuse's own first stop records its creation.
 func TestReusedTidIsCreatedAgainAfterAnEventlessStop(t *testing.T) {
