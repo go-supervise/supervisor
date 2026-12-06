@@ -295,6 +295,9 @@ func serve(f Fds, h Host, cfg *Config, limits map[string]string, st *State, live
 		live[r.Service] = &Live{Child: c, Epoch: epoch, Notify: notify}
 		say(f.Status, "S "+svc+" "+strconv.Itoa(c.PID)+"\n")
 	case KindReapAck:
+		// An answer "R 15" (child running) still consumed this record's sequence
+		// number (LastSeq above): a core that wants the acknowledgement honoured
+		// must resend it with a NEW sequence number, not the same one.
 		l := live[r.Service]
 		if l == nil {
 			say(f.Status, "N "+svc+"\n")
