@@ -47,10 +47,14 @@ A Linux PID-1 reaper plus a restart loop over an OCI-style runtime.
    received events (`supervisor.go:119-147@3f2790b`), so a dropped record means
    no restart and `st.done` never closed. In svd every exit is a state input
    (MainExit, TreeEmpty); losing one would break the event table of §3.4.
-3. **A start/exit race.** The pid is learned through `rt.State` **after**
-   `rt.Start` returns, then indexed (`supervisor.go:95-110@3f2790b`). An exit
-   reaped before line 109 runs finds no index entry and is ignored
-   (`supervisor.go:122-125@3f2790b`): the same lost exit as item 2.
+3. **An unindexed pid.** The pid is learned through `rt.State` **after**
+   `rt.Start` returns, then indexed only if it is positive
+   (`supervisor.go:95-110@3f2790b`). There is no start/exit race: the only
+   reader of the events, `consumeReaper`, starts after every initial
+   `startOne` (`supervisor.go:61-73`), an early exit waits in the channel, and
+   a restart's `startOne` runs inside `consumeReaper` itself (`:139`). But when
+   `rt.State` fails or returns pid ≤ 0 (`:100-103`, `:108`), the pid is never
+   indexed, its exit is ignored (`:122-125`), and it is lost as in item 2.
 4. **Linux only, PID 1 only.** `reaper.go:1` is `//go:build linux`;
    `reaper_stub.go` is a no-op elsewhere. A grep of the repository for
    `PR_SET_CHILD_SUBREAPER`, `Setpgid`, `Pdeathsig` and `pidfd` found nothing:
@@ -60,7 +64,8 @@ A Linux PID-1 reaper plus a restart loop over an OCI-style runtime.
 5. **No restart intensity.** `shouldRestart` applies `RestartAlways` /
    `RestartOnFailure` with no limit and no delay
    (`supervisor.go:150-162@3f2790b`). `starts` and `lastStart` are recorded
-   (`:106-107`) but only logged (`:112`), never used to decide. svd charges R_A and the payer's counter
+   (`:106-107`); `starts` is only logged (`:112`) and `lastStart` is never
+   read. Neither is used to decide. svd charges R_A and the payer's counter
    and fails or escalates on overflow (`SUPERVISOR.md:867-880`).
 6. **No tree.** `Stop` sends TERM, waits `grace`, then KILL, by runtime id
    (`supervisor.go:167-196@3f2790b`). svd stops a **tree**: a cgroup, a job
@@ -94,7 +99,9 @@ sliding-window history and a backoff.
    and the result capped at 5 min (`state.go:345-366@cf45179`). svd's delay is
    min(initial · factor^(|R_A(now)|−1), max) (`SUPERVISOR.md:880`): the
    exponent is the **window count**, which decays, where respawn's is the
-   lifetime attempt counter (`attempts`, `state.go:419-427`), which does not.
+   attempt counter of the `VMState` (`attempts`, `state.go:419-427`), which
+   never decreases while that `VMState` lives (`Watch` creates a new one,
+   `reconciler.go:76,82`).
    The factor is fixed at 2 and the ceiling at 5 min.
 4. **Unhealthy.** An Unhealthy signal maps to Stop, then Start
    (`state.go:327-329@cf45179`).
@@ -104,11 +111,13 @@ sliding-window history and a backoff.
    distinguishes a service's own failure from one it was dragged into. svd
    charges only a service's own failure (`SUPERVISOR.md:901`), settles
    dependents dragged by DepLost uncharged (`:902`), so a restart dragging N
-   dependents charges exactly once (`:904`), pays a per-principal counter R_p
+   dependents charges exactly once (`:904`; in respawn an Unhealthy Stop then
+   Start is one charge, but there are no dependents), pays a per-principal counter R_p
    or R_inst (`:868-871`) and escalates the instance to Quiescing on the
    owner's overflow (`:873`). None of these exists in respawn.
-6. **Vocabulary.** The API is about VMs (`VMActions`, `Signal.VMName`,
-   `StartVM`/`StopVM` at `reconciler.go:202-213@cf45179`).
+6. **Vocabulary.** The API is about VMs: `VMActions` (`state.go:170@cf45179`),
+   `Signal.VMName` (`state.go:156`), called as `StartVM`/`StopVM`
+   (`reconciler.go:202-213`).
 
 **Verdict.** respawn covers at most a subset of svd §3.3: one counter with one
 window and one backoff. svd needs two counters per charge (R_A and the payer's),
@@ -122,7 +131,7 @@ the arithmetic is a few lines and svd's differs (item 3).
 | concern | go-proc/supervisor | go-proc/respawn | svd |
 |---|---|---|---|
 | reap order | `wait4(-1)` reaps first | — | observe, drain, then reap (R3-L2) |
-| exit lost | yes (full buffer; start race) | — | never: every exit is an input |
+| exit lost | yes (full buffer; pid not indexed) | — | never: every exit is an input |
 | OS | Linux, PID 1 | any (no process code) | Linux, FreeBSD, Windows, macOS |
 | restart limit | none | count in window, Cooldown | R_A and payer, Failed or Quiescing |
 | cause of a charge | — | none | own failure only; once per cascade |
